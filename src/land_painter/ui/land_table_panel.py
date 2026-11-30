@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -40,6 +41,7 @@ from ..land_table import ADD, IN, LOT, MULTIPLY, OPS, Adjustment, Condition, Fla
 from ..metrics import ResidualSignal, compute, per_unit_land_evidence, residual_signal
 from ..session import Session
 from .colors import MUTED
+from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
 
 
@@ -122,6 +124,9 @@ class NeighborhoodPicker(QComboBox):
 # --- Condition picker --------------------------------------------------------------------------
 
 
+PERCENTILE_PRESETS = (5, 10, 25, 50, 75, 90, 95)
+
+
 class ConditionPicker(QWidget):
     """Choose a condition on a characteristic, with a live count of matching parcels.
 
@@ -151,11 +156,31 @@ class ConditionPicker(QWidget):
         self.matches = QLabel()
         self.matches.setWordWrap(True)
 
+        self.histogram = HistogramSlider()
         self.continuous = QWidget()
-        row = QHBoxLayout(self.continuous)
-        row.setContentsMargins(0, 0, 0, 0)
+        cont = QVBoxLayout(self.continuous)
+        cont.setContentsMargins(0, 0, 0, 0)
+        cont.addWidget(self.histogram)
+        # Quick-select presets: set the cutoff to a percentile of the field in this neighborhood.
+        presets = QHBoxLayout()
+        presets.setSpacing(3)
+        snap_label = QLabel("Snap to:")
+        snap_label.setStyleSheet(f"color: {MUTED}")
+        presets.addWidget(snap_label)
+        for p in PERCENTILE_PRESETS:
+            button = QToolButton()
+            button.setText(f"{p:g}%")
+            button.setToolTip(f"Set the cutoff to the {p:g}th percentile — the value below which "
+                              f"{p:g}% of this neighborhood's parcels fall.")
+            button.clicked.connect(lambda _=False, pct=p: self._set_percentile(pct))
+            presets.addWidget(button)
+        presets.addStretch()
+        cont.addLayout(presets)
+        row = QHBoxLayout()
         row.addWidget(self.op)
         row.addWidget(self.value, 1)
+        cont.addLayout(row)
+        cont.addStretch()
         self.categorical = QWidget()
         col = QVBoxLayout(self.categorical)
         col.setContentsMargins(0, 0, 0, 0)
@@ -173,9 +198,13 @@ class ConditionPicker(QWidget):
 
         self.field.currentIndexChanged.connect(self._field_changed)
         self.op.currentIndexChanged.connect(self._update_matches)
+        self.op.currentIndexChanged.connect(lambda: self.histogram.set_op(self.op.currentText()))
         self.value.valueChanged.connect(self._update_matches)
+        self.value.valueChanged.connect(self.histogram.set_threshold)
         self.values.itemChanged.connect(self._update_matches)
         self.search.textChanged.connect(self._filter_values)
+        # Dragging the histogram line writes back to the value box (the source of truth).
+        self.histogram.thresholdChanged.connect(self.value.setValue)
 
         if not self.fields:
             self.field.setEnabled(False)
@@ -226,6 +255,17 @@ class ConditionPicker(QWidget):
     def _field_changed(self) -> None:
         key, kind = self.field.currentData()
         self.condition.setCurrentWidget(self.continuous if kind == CONTINUOUS else self.categorical)
+        if kind == CONTINUOUS:
+            self.histogram.set_values(self._session.dataset.characteristic(key)[self._parcels])
+            self.histogram.set_op(self.op.currentText())
+            # Seed a visible line when the current value sits outside the data (e.g. the
+            # default 0). An explicit value from load() is applied after this and stands.
+            median = self.histogram.median()
+            in_range = self.histogram.vmin <= self.value.value() <= self.histogram.vmax
+            if median is not None and not in_range:
+                self.value.setValue(median)
+            else:
+                self.histogram.set_threshold(self.value.value())
         if kind != CONTINUOUS:
             self.values.blockSignals(True)
             self.values.clear()
@@ -237,6 +277,11 @@ class ConditionPicker(QWidget):
             self.values.blockSignals(False)
             self._filter_values()
         self._update_matches()
+
+    def _set_percentile(self, p: float) -> None:
+        value = self.histogram.percentile(p)
+        if value is not None:
+            self.value.setValue(value)  # moves the line and refreshes the match count
 
     def _filter_values(self) -> None:
         text = self.search.text().lower()
