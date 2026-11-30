@@ -7,7 +7,7 @@ from test_core import synthetic
 from land_painter.data.config import CATEGORICAL, CONTINUOUS, ColumnRef, parcel_only_config
 from land_painter.data.dataset import build_dataset
 from land_painter.data.sources import inspect
-from land_painter.land_table import ADD, IN, MULTIPLY, Adjustment, Condition, FlatRate, LandTable, split_tables
+from land_painter.land_table import ADD, IN, MULTIPLY, Adjustment, Condition, Filter, FlatRate, LandTable, split_tables
 from land_painter.neighborhoods import ROOT
 from land_painter.session import Session
 
@@ -168,18 +168,45 @@ def test_dialogs_build_conditions(qapp, session):
     adjustment = Adjustment(zone(session, "C"), MULTIPLY, 1.5, "Commercial")
     dialog = AdjustmentDialog(session, parcels, adjustment, base_table=LandTable("Area", FlatRate(2.0)))
     assert dialog.result_adjustment() == adjustment
-    assert dialog.picker.match_count() == 3 and dialog._ok.isEnabled()
+    assert dialog.filters.match_count() == 3 and dialog._ok.isEnabled()
 
     split = SplitDialog(session, ROOT)
-    picker = split.picker
+    picker = split.filters.terms[0]
     picker.field.setCurrentIndex(picker.field.findText("zone"))
     assert not split._ok.isEnabled()  # no value ticked yet
     item = next(picker.values.item(i) for i in range(picker.values.count()) if picker.values.item(i).text() == "R2")
     item.setCheckState(Qt.CheckState.Checked)
     assert split._ok.isEnabled()
-    assert split.condition_value() == zone(session, "R2")
+    assert split.filter_value() == Filter((zone(session, "R2"),))
     assert split.name_value() == "zone is R2"
     split.name.textEdited.emit("Custom")
     split.name.setText("Custom")
     item.setCheckState(Qt.CheckState.Unchecked)
     assert split.name_value() == "Custom"  # an edited name is kept
+
+
+def test_adjustment_dialog_and_conditions(qapp, session):
+    from land_painter.ui.land_table_panel import AdjustmentDialog
+
+    parcels = np.arange(10)
+    dialog = AdjustmentDialog(session, parcels, base_table=LandTable("Area", FlatRate(2.0)))
+    editor = dialog.filters
+
+    t0 = editor.terms[0]  # acres >= 3
+    t0.field.setCurrentIndex(t0.field.findText("acres"))
+    t0.op.setCurrentText(">=")
+    t0.value.setValue(3)
+
+    editor.add_button.click()  # AND acres < 7
+    t1 = editor.terms[1]
+    t1.field.setCurrentIndex(t1.field.findText("acres"))
+    t1.op.setCurrentText("<")
+    t1.value.setValue(7)
+
+    filt = editor.filter_value()
+    assert len(filt.terms) == 2
+    assert editor.match_count() == 4  # acres in [3, 7): 3, 4, 5, 6
+    assert dialog.result_adjustment().condition == filt
+
+    t1.remove_button.click()  # back to a single term
+    assert len(editor.terms) == 1 and editor.match_count() == 7  # acres >= 3: 3..9

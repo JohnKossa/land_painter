@@ -12,6 +12,7 @@ from land_painter.land_table import (
     MULTIPLY,
     Adjustment,
     Condition,
+    Filter,
     FlatRate,
     LandTable,
     evaluate,
@@ -40,6 +41,36 @@ def test_evaluate_multiplies_before_adding():
     # parcel 0: 1000 × 2 ; parcel 1: 1000 ; parcel 2: 1000 × 2 + 5 ; parcel 3: units missing
     assert values[:3].tolist() == [2000.0, 1000.0, 2005.0]
     assert np.isnan(values[3])
+
+
+def test_filter_and_mask(session):
+    p = session.dataset.config.parcel_file
+    parcels = np.arange(10)
+    # A numeric range: acres in [3, 7) → 3, 4, 5, 6.
+    rng = Filter((Condition(f"{p}::acres", ">=", 3), Condition(f"{p}::acres", "<", 7)))
+    assert np.flatnonzero(rng.mask(parcels, session.dataset.characteristic)).tolist() == [3, 4, 5, 6]
+    # A numeric + categorical pairing: zone is R1 (0,3,6,9) AND acres < 5 (0..4) → 0, 3.
+    mixed = Filter((Condition(f"{p}::zone", IN, values=("R1",)), Condition(f"{p}::acres", "<", 5)))
+    assert np.flatnonzero(mixed.mask(parcels, session.dataset.characteristic)).tolist() == [0, 3]
+    assert mixed.fields == (f"{p}::zone", f"{p}::acres")
+
+
+def test_filter_round_trip_and_legacy():
+    f = Filter((Condition("a", ">=", 3), Condition("a", "<", 7)))
+    assert Filter.from_dict(f.to_dict()) == f
+    # A session saved before AND conditions stored a bare single-condition dict.
+    legacy = {"field": "a", "op": ">", "value": 5.0, "values": []}
+    assert Filter.from_dict(legacy) == Filter((Condition("a", ">", 5.0),))
+
+
+def test_adjustment_wraps_bare_condition():
+    a = Adjustment(Condition("f", ">", 1), ADD, 50.0)
+    assert a.condition == Filter((Condition("f", ">", 1),))  # auto-wrapped
+    assert Adjustment.from_dict(a.to_dict()) == a
+    # A legacy adjustment dict (single condition, no "terms") still loads.
+    legacy = {"condition": {"field": "f", "op": ">", "value": 1.0, "values": []},
+              "kind": ADD, "amount": 50.0, "name": ""}
+    assert Adjustment.from_dict(legacy) == a
 
 
 def test_table_round_trip():

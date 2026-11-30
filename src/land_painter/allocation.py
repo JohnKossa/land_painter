@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .data.config import DEPRECIATED_COST
-from .land_table import Condition
+from .land_table import Condition, Filter
 from .sales import sales_in_scope
 
 
@@ -103,8 +103,8 @@ def _premium(level: np.ndarray, X: np.ndarray, groups: np.ndarray, n_groups: int
     return Premium(beta, se, median, percent, percent * median)
 
 
-def amenity_allocation(session, condition: Condition, parcel_mask: np.ndarray, controls: dict[str, np.ndarray],
-                       land: np.ndarray | None = None) -> AmenityCheck:
+def amenity_allocation(session, condition: Condition | Filter, parcel_mask: np.ndarray,
+                       controls: dict[str, np.ndarray], land: np.ndarray | None = None) -> AmenityCheck:
     """Run the check on the improved sales of the parcels in ``parcel_mask``.
 
     ``controls`` maps a label to a per-parcel array (NaN where missing).
@@ -129,7 +129,7 @@ def amenity_allocation(session, condition: Condition, parcel_mask: np.ndarray, c
         ok &= np.isfinite(values[parcel])
     chosen = np.flatnonzero(ok)
     p = parcel[chosen]
-    amenity = condition.mask(dataset.characteristic(condition.field)[p]).astype(float)
+    amenity = Filter.of(condition).mask(p, dataset.characteristic).astype(float)
 
     result = AmenityCheck(len(chosen), int(amenity.sum()))
     if result.n_sales == 0:

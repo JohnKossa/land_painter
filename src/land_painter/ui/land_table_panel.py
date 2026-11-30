@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -37,7 +39,7 @@ from PySide6.QtWidgets import (
 
 from ..data.config import CONTINUOUS
 from ..format import money
-from ..land_table import ADD, IN, LOT, MULTIPLY, OPS, Adjustment, Condition, FlatRate, LandTable, evaluate
+from ..land_table import ADD, IN, LOT, MULTIPLY, OPS, Adjustment, Condition, Filter, FlatRate, LandTable, evaluate
 from ..metrics import ResidualSignal, compute, per_unit_land_evidence, residual_signal
 from ..session import Session
 from .colors import MUTED
@@ -136,11 +138,14 @@ class ConditionPicker(QWidget):
 
     changed = Signal()
 
-    def __init__(self, session: Session, parcels: np.ndarray, parent=None):
+    def __init__(self, session: Session, parcels: np.ndarray, parent=None, show_match_count: bool = True):
         super().__init__(parent)
         self._session = session
         self._parcels = parcels
         self.fields = session.dataset.filter_fields()
+        # When embedded as one term of a FilterEditor, the editor shows a single
+        # combined count instead, so this picker hides its own.
+        self._show_match_count = show_match_count
 
         self.field = QComboBox()
         for key, label, kind in self.fields:
@@ -194,7 +199,8 @@ class ConditionPicker(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.field)
         layout.addWidget(self.condition, 1)
-        layout.addWidget(self.matches)
+        if show_match_count:
+            layout.addWidget(self.matches)
 
         self.field.currentIndexChanged.connect(self._field_changed)
         self.op.currentIndexChanged.connect(self._update_matches)
@@ -302,6 +308,152 @@ class ConditionPicker(QWidget):
         self.changed.emit()
 
 
+_CARD_STYLE = "QFrame#filterCard { border: 1px solid rgba(255,255,255,28); border-radius: 6px; }"
+
+
+class FilterEditor(QWidget):
+    """Edit a conjunction (AND) of conditions as a stack of condition cards.
+
+    Each card is a :class:`ConditionPicker` term; a parcel matches only when it
+    matches every term. One combined count is shown for the whole filter. ``changed``
+    fires whenever any term, or the set of terms, changes.
+    """
+
+    changed = Signal()
+
+    def __init__(self, session: Session, parcels: np.ndarray, parent=None):
+        super().__init__(parent)
+        self._session = session
+        self._parcels = parcels
+        self._terms: list[ConditionPicker] = []
+        self._available = bool(session.dataset.filter_fields())
+
+        self._cards = QVBoxLayout()
+        self._cards.setContentsMargins(0, 0, 0, 0)
+        self._cards.setSpacing(6)
+        self.add_button = QPushButton("+ Add condition (AND)")
+        self.add_button.clicked.connect(lambda: self._add_term())
+        self.matches = QLabel()
+        self.matches.setWordWrap(True)
+
+        inner = QWidget()
+        inner_layout = QVBoxLayout(inner)
+        inner_layout.setContentsMargins(0, 0, 0, 0)
+        inner_layout.addLayout(self._cards)
+        inner_layout.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignLeft)
+        inner_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(inner)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(scroll, 1)
+        layout.addWidget(self.matches)
+
+        if not self._available:
+            self.add_button.setEnabled(False)
+            self.matches.setText("No characteristics are available for filters. Mark some as Continuous or "
+                                 "Categorical on the review screen when creating a session.")
+        self._add_term()  # always start with one term
+
+    # --- Public surface --------------------------------------------------------
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def complete(self) -> bool:
+        return self._available and bool(self._terms) and all(t.complete for t in self._terms)
+
+    @property
+    def terms(self) -> list[ConditionPicker]:
+        return list(self._terms)
+
+    def filter_value(self) -> Filter:
+        return Filter(tuple(t.condition_value() for t in self._terms))
+
+    def match_count(self) -> int:
+        """Parcels matching every *complete* term (incomplete terms don't constrain yet)."""
+        complete = [t.condition_value() for t in self._terms if t.complete]
+        if not complete:
+            return len(self._parcels)
+        mask = Filter(tuple(complete)).mask(self._parcels, self._session.dataset.characteristic)
+        return int(mask.sum())
+
+    def set_field(self, key: str) -> None:
+        """Point the first term at a field (used by the candidate-field ranker)."""
+        if self._terms:
+            self._terms[0].set_field(key)
+
+    def load(self, filt: Filter) -> None:
+        for picker in self._terms:  # clear unconditionally (even the last card)
+            self._cards.removeWidget(picker.card)
+            picker.card.deleteLater()
+        self._terms = []
+        for term in filt.terms:
+            self._add_term(term)
+        if not self._terms:  # a Filter always has ≥1 term, but never leave the editor empty
+            self._add_term()
+
+    # --- Term management -------------------------------------------------------
+
+    def _add_term(self, condition: Condition | None = None) -> None:
+        picker = ConditionPicker(self._session, self._parcels, show_match_count=False)
+        if condition is not None:
+            picker.load(condition)
+        picker.changed.connect(self._term_changed)
+
+        card = QFrame()
+        card.setObjectName("filterCard")
+        card.setStyleSheet(_CARD_STYLE)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(8, 6, 8, 8)
+        header = QHBoxLayout()
+        picker.and_label = QLabel()
+        picker.and_label.setStyleSheet(f"color: {MUTED}; font-weight: bold")
+        header.addWidget(picker.and_label)
+        header.addStretch()
+        picker.remove_button = QToolButton()
+        picker.remove_button.setText("✕")
+        picker.remove_button.setToolTip("Remove this condition")
+        picker.remove_button.clicked.connect(lambda _=False, p=picker: self._remove_term(p))
+        header.addWidget(picker.remove_button)
+        box.addLayout(header)
+        box.addWidget(picker)
+        picker.card = card
+
+        self._terms.append(picker)
+        self._cards.addWidget(card)
+        self._relabel()
+        self._term_changed()
+
+    def _remove_term(self, picker: ConditionPicker) -> None:
+        if picker not in self._terms or len(self._terms) <= 1:
+            return
+        self._terms.remove(picker)
+        self._cards.removeWidget(picker.card)
+        picker.card.deleteLater()
+        self._relabel()
+        self._term_changed()
+
+    def _relabel(self) -> None:
+        # First card reads "Where"; the rest read "AND". A lone term can't be removed.
+        for i, term in enumerate(self._terms):
+            term.and_label.setText("Where" if i == 0 else "AND")
+            term.remove_button.setEnabled(len(self._terms) > 1)
+
+    def _term_changed(self) -> None:
+        if self._available:
+            n, total = self.match_count(), len(self._parcels)
+            incomplete = any(not t.complete for t in self._terms)
+            tail = " · finish every condition" if incomplete else ""
+            self.matches.setText(f"Matches {n:,} of {total:,} parcels in this neighborhood{tail}")
+        self.changed.emit()
+
+
 # --- Adjustment dialog ------------------------------------------------------------------------
 
 
@@ -373,7 +525,7 @@ class AdjustmentDialog(QDialog):
 
         self.name = QLineEdit()
         self.name.setPlaceholderText("optional, e.g. \"Lake access\"")
-        self.picker = ConditionPicker(session, parcels)
+        self.filters = FilterEditor(session, parcels)
         self.rank = QPushButton("Rank candidate fields…")
         self.rank.setToolTip("Rank every field by how strongly it tracks where the land table over- or\n"
                              "under-values against this neighborhood's sales — a hint for what to adjust next.")
@@ -400,7 +552,7 @@ class AdjustmentDialog(QDialog):
 
         form = QFormLayout()
         form.addRow("Name:", self.name)
-        form.addRow("Applies where:", self.picker)
+        form.addRow("Applies where:", self.filters)
         form.addRow("", self.rank)
         form.addRow("Effect:", self.multiply)
         form.addRow("", self.add)
@@ -417,11 +569,11 @@ class AdjustmentDialog(QDialog):
         layout.addLayout(form, 1)
         layout.addWidget(buttons)
 
-        self.picker.changed.connect(self._condition_changed)
+        self.filters.changed.connect(self._condition_changed)
         self.multiply.toggled.connect(self._kind_changed)
 
-        if adjustment is not None and self.picker.available:
-            self.picker.load(adjustment.condition)
+        if adjustment is not None and self.filters.available:
+            self.filters.load(adjustment.condition)
             (self.multiply if adjustment.kind == MULTIPLY else self.add).setChecked(True)
             self.amount.setValue(adjustment.amount)
             self.name.setText(adjustment.name)
@@ -431,12 +583,12 @@ class AdjustmentDialog(QDialog):
         if self.multiply.isChecked() and self.amount.value() == 0:
             self.amount.setValue(1.0)
 
-    def condition_value(self) -> Condition:
-        return self.picker.condition_value()
+    def filter_value(self) -> Filter:
+        return self.filters.filter_value()
 
     def _condition_changed(self) -> None:
-        self._ok.setEnabled(self.picker.complete)
-        self.guess.setEnabled(self._base_table is not None and self.picker.available)
+        self._ok.setEnabled(self.filters.complete)
+        self.guess.setEnabled(self._base_table is not None and self.filters.complete)
         self.guess_info.clear()  # any earlier guess no longer matches this condition
 
     def _rank_candidates(self) -> None:
@@ -451,7 +603,7 @@ class AdjustmentDialog(QDialog):
             return
         dialog = _CandidatesDialog(signals, self)
         if dialog.exec() and dialog.chosen is not None:
-            self.picker.set_field(dialog.chosen)
+            self.filters.set_field(dialog.chosen)
 
     def _guess(self) -> None:
         """Suggest the amount from the data.
@@ -467,13 +619,12 @@ class AdjustmentDialog(QDialog):
         if self._base_table is None:
             return
         dataset = self._session.dataset
-        condition = self.condition_value()
-        if condition.op == IN and not condition.values:
-            self.guess_info.setText("Pick at least one value to match first.")
+        if not self.filters.complete:
+            self.guess_info.setText("Finish the condition(s) first.")
             return
         units = dataset.unit_values(self._base_table.unit)[self._parcels]
         land = evaluate(self._base_table, units, dataset.characteristic, self._parcels)
-        matched = condition.mask(dataset.characteristic(condition.field)[self._parcels])
+        matched = self.filter_value().mask(self._parcels, dataset.characteristic)
 
         if self.multiply.isChecked():
             self._guess_multiplier(land, units, matched)
@@ -522,7 +673,7 @@ class AdjustmentDialog(QDialog):
         self.accept()
 
     def result_adjustment(self) -> Adjustment:
-        return Adjustment(self.condition_value(), MULTIPLY if self.multiply.isChecked() else ADD,
+        return Adjustment(self.filter_value(), MULTIPLY if self.multiply.isChecked() else ADD,
                           self.amount.value(), self.name.text().strip())
 
 
@@ -543,7 +694,7 @@ class SplitDialog(QDialog):
         self.setWindowTitle(f"Split {parent_name} by filter")
         self.resize(520, 560)
         self._session = session
-        self.picker = ConditionPicker(session, np.flatnonzero(model.assignment == neighborhood))
+        self.filters = FilterEditor(session, np.flatnonzero(model.assignment == neighborhood))
         self.name = QLineEdit()
         self._name_edited = False
         self.name.textEdited.connect(lambda _: setattr(self, "_name_edited", True))
@@ -555,7 +706,7 @@ class SplitDialog(QDialog):
         note.setStyleSheet(f"color: {MUTED}")
 
         form = QFormLayout()
-        form.addRow("Parcels where:", self.picker)
+        form.addRow("Parcels where:", self.filters)
         form.addRow("New name:", self.name)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Split")
@@ -568,16 +719,16 @@ class SplitDialog(QDialog):
         layout.addWidget(note)
         layout.addWidget(buttons)
 
-        self.picker.changed.connect(self._condition_changed)
+        self.filters.changed.connect(self._condition_changed)
         self._condition_changed()
 
     def _condition_changed(self) -> None:
-        self._ok.setEnabled(self.picker.complete and self.picker.match_count() > 0)
-        if self.picker.available and not self._name_edited:
-            self.name.setText(self._session.describe_condition(self.condition_value()))
+        self._ok.setEnabled(self.filters.complete and self.filters.match_count() > 0)
+        if self.filters.complete and not self._name_edited:
+            self.name.setText(self._session.describe_condition(self.filter_value()))
 
-    def condition_value(self) -> Condition:
-        return self.picker.condition_value()
+    def filter_value(self) -> Filter:
+        return self.filters.filter_value()
 
     def name_value(self) -> str:
         return self.name.text().strip()
@@ -762,11 +913,14 @@ class LandTablePanel(QWidget):
     def _show_adjustments(self) -> None:
         table = self.draft
         labels = {key: label for key, label, _ in self.session.dataset.filter_fields()}
+
+        def label_for(key: str) -> str:
+            return labels.get(key, key.split("::", 1)[-1])
+
         self.adjustments.setRowCount(len(table.adjustments))
         for r, adj in enumerate(table.adjustments):
-            field = labels.get(adj.condition.field, adj.condition.field.split("::", 1)[-1])
-            where = adj.condition.describe(field)
-            n = int(adj.condition.mask(self.session.dataset.characteristic(adj.condition.field)[self._parcels]).sum())
+            where = adj.condition.describe(label_for)
+            n = int(adj.condition.mask(self._parcels, self.session.dataset.characteristic).sum())
             for c, text in enumerate([f"{adj.name}: {where}" if adj.name else where, adj.describe(), f"{n:,}"]):
                 item = QTableWidgetItem(text)
                 item.setToolTip(where)

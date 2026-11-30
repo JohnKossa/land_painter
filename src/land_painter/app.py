@@ -417,7 +417,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         dialog = SplitDialog(self.session, index, self)
         if not dialog.exec():
             return
-        child = self.session.split_neighborhood(index, dialog.condition_value(), dialog.name_value())
+        child = self.session.split_neighborhood(index, dialog.filter_value(), dialog.name_value())
         self._after_split(child)
 
     def _convert_adjustment(self, neighborhood: int, position: int) -> None:

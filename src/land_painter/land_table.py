@@ -60,11 +60,55 @@ class Condition:
 
 
 @dataclass(frozen=True)
+class Filter:
+    """A conjunction of conditions: a parcel matches only when it matches every term.
+
+    One term covers the old single-condition case; several AND together (a numeric
+    range is two terms on the same field, a pairing two terms on different fields).
+    """
+
+    terms: tuple[Condition, ...]
+
+    def mask(self, parcels: np.ndarray, characteristic: Callable[[str], np.ndarray]) -> np.ndarray:
+        """Which of ``parcels`` match every term. ``characteristic(key)`` returns a column
+        for *all* parcels; each term reads its own field. No terms matches everything."""
+        result = np.ones(len(parcels), dtype=bool)
+        for term in self.terms:
+            result &= term.mask(characteristic(term.field)[parcels])
+        return result
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(term.field for term in self.terms))  # unique, order kept
+
+    def describe(self, label_for: Callable[[str], str]) -> str:
+        return " and ".join(term.describe(label_for(term.field)) for term in self.terms)
+
+    def to_dict(self) -> dict:
+        return {"terms": [term.to_dict() for term in self.terms]}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> Filter:
+        if "terms" in d:
+            return cls(tuple(Condition.from_dict(t) for t in d["terms"]))
+        return cls((Condition.from_dict(d),))  # legacy: a single bare condition dict
+
+    @classmethod
+    def of(cls, condition: Condition | Filter) -> Filter:
+        """Normalize a bare ``Condition`` (or an existing ``Filter``) to a ``Filter``."""
+        return condition if isinstance(condition, cls) else cls((condition,))
+
+
+@dataclass(frozen=True)
 class Adjustment:
-    condition: Condition
+    condition: Filter  # a bare Condition is accepted and wrapped (see __post_init__)
     kind: str  # MULTIPLY or ADD
     amount: float
     name: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.condition, Condition):
+            object.__setattr__(self, "condition", Filter((self.condition,)))
 
     def describe(self) -> str:
         if self.kind == MULTIPLY:
@@ -76,7 +120,9 @@ class Adjustment:
 
     @classmethod
     def from_dict(cls, d: dict) -> Adjustment:
-        return cls(Condition.from_dict(d["condition"]), d["kind"], d["amount"], d.get("name", ""))
+        # Filter.from_dict reads both the new {"terms": [...]} shape and the legacy
+        # single-condition dict, so sessions saved before AND conditions still load.
+        return cls(Filter.from_dict(d["condition"]), d["kind"], d["amount"], d.get("name", ""))
 
 
 # --- Rate models -------------------------------------------------------------------
@@ -139,7 +185,7 @@ def components(table: LandTable, units: np.ndarray, field_data: Callable[[str], 
     multiplier = np.ones(len(parcels))
     addition = np.zeros(len(parcels))
     for adjustment in table.adjustments:
-        matched = adjustment.condition.mask(field_data(adjustment.condition.field)[parcels])
+        matched = adjustment.condition.mask(parcels, field_data)
         if adjustment.kind == MULTIPLY:
             multiplier[matched] *= adjustment.amount
         else:

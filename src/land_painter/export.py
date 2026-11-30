@@ -95,8 +95,11 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
             "adjustments": len(t.adjustments) if t else 0,
         })
         for order, adj in enumerate(t.adjustments if t else (), start=1):
-            column, source = _field_name(adj.condition.field)
-            c = adj.condition
+            # The structured field/operator/value columns only fit a single term; for a
+            # compound (AND) filter they are left null and the full, human-readable
+            # ``condition`` string carries every term.
+            term = adj.condition.terms[0] if len(adj.condition.terms) == 1 else None
+            column, source = _field_name(term.field) if term else (None, None)
             adjustments.append({
                 "neighborhood": nb.name,
                 "neighborhood_path": paths[i],
@@ -104,10 +107,10 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
                 "name": adj.name or None,
                 "field": column,
                 "field_source": source,
-                "operator": c.op,
-                "value": None if c.op == IN else c.value,
-                "values": "|".join(c.values) if c.op == IN else None,
-                "condition": c.describe(column),
+                "operator": term.op if term else None,
+                "value": (term.value if term.op != IN else None) if term else None,
+                "values": ("|".join(term.values) if term.op == IN else None) if term else None,
+                "condition": adj.condition.describe(lambda key: _field_name(key)[0]),
                 "effect": adj.kind,
                 "amount": adj.amount,
             })

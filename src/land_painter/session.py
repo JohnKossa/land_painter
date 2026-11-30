@@ -38,7 +38,7 @@ from .actions import (
 )
 from .data.config import ImportConfig
 from .data.dataset import Dataset, build_dataset
-from .land_table import Condition, LandTable, evaluate, split_tables
+from .land_table import Condition, Filter, LandTable, evaluate, split_tables
 from .neighborhoods import ROOT, NeighborhoodModel
 from .sales import sales_fingerprint
 
@@ -280,16 +280,16 @@ class Session:
         self.do(CreateNeighborhood(parent, members, f"N{index}", index))
         return index
 
-    def describe_condition(self, condition: Condition) -> str:
+    def describe_condition(self, condition: Condition | Filter) -> str:
         labels = {key: label for key, label, _ in self.dataset.filter_fields()}
-        return condition.describe(labels.get(condition.field, condition.field.split("::", 1)[-1]))
+        return Filter.of(condition).describe(lambda key: labels.get(key, key.split("::", 1)[-1]))
 
-    def matching_parcels(self, neighborhood: int, condition: Condition) -> np.ndarray:
+    def matching_parcels(self, neighborhood: int, condition: Condition | Filter) -> np.ndarray:
         """Parcels directly in ``neighborhood`` (not in its children) that match ``condition``."""
         parcels = np.flatnonzero(self.neighborhoods.assignment == neighborhood)
-        return parcels[condition.mask(self.dataset.characteristic(condition.field)[parcels])]
+        return parcels[Filter.of(condition).mask(parcels, self.dataset.characteristic)]
 
-    def split_neighborhood(self, parent: int, condition: Condition, name: str | None = None) -> int | None:
+    def split_neighborhood(self, parent: int, condition: Condition | Filter, name: str | None = None) -> int | None:
         """Move the parcels directly in ``parent`` that match ``condition`` into a new child.
 
         The child starts with a copy of the parent's land table. Returns the
