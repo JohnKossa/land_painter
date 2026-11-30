@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QCursor, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -276,10 +276,32 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         dock.visibilityChanged.connect(self._popup_visibility)
         view = self._view_menu()
         view.addAction(dock.toggleViewAction())
-        self.popup_on_click = QAction("Open Neighborhood on Click", self)
-        self.popup_on_click.setCheckable(True)
-        self.popup_on_click.setChecked(True)
-        view.addAction(self.popup_on_click)
+        self._build_click_mode(view)
+
+    def _build_click_mode(self, view) -> None:
+        """Set up the 'what does a click do' mode, shown both in the View menu and as
+        an always-visible toggle floating over the map."""
+        from .ui.map_mode_overlay import MapModeOverlay
+
+        self.act_open_neighborhood = QAction("Neighborhood", self)
+        self.act_inspect_parcel = QAction("Parcel", self)
+        group = self.click_mode_group = QActionGroup(self)
+        for act, tip in ((self.act_open_neighborhood, "Click a parcel to open its neighborhood"),
+                         (self.act_inspect_parcel, "Click a parcel to inspect its details")):
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            group.addAction(act)
+        self.act_open_neighborhood.setChecked(True)
+
+        menu = view.addMenu("On Click")
+        menu.addAction(self.act_open_neighborhood)
+        menu.addAction(self.act_inspect_parcel)
+
+        self.map_mode_overlay = MapModeOverlay(self.act_open_neighborhood, self.act_inspect_parcel)
+        self.map_mode_overlay.attach(self.map)
+
+    def _click_mode(self) -> str:
+        return "parcel" if self.act_inspect_parcel.isChecked() else "neighborhood"
 
     def _open_popup(self) -> None:
         dock = self.popup_dock
@@ -618,10 +640,14 @@ class MainWindow(SessionFilesMixin, QMainWindow):
     def _on_part_clicked(self, part: int) -> None:
         parcel = int(self.layer.part_parcel[part])
         self._select(int(self.session.neighborhoods.assignment[parcel]))
-        if self.popup_on_click.isChecked():
+        if self._click_mode() == "parcel":
+            # Inspect mode: raise the details panel for the clicked parcel. The
+            # neighborhood selection above already syncs an open neighborhood popup.
+            self._show_parcel_details(parcel)
+        else:
             self._open_popup()
-        if self.parcel_details_dock.isVisible():
-            self._render_parcel_details(parcel)
+            if self.parcel_details_dock.isVisible():
+                self._render_parcel_details(parcel)
         value = self.session.land_values[parcel]
         name = self.session.neighborhoods.neighborhoods[self.selected].name
         self.statusBar().showMessage(
