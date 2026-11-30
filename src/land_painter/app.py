@@ -415,10 +415,14 @@ class MainWindow(SessionFilesMixin, QMainWindow):
                                     "starts with a copy of this neighborhood's applied land table.")
             return
         dialog = SplitDialog(self.session, index, self)
-        if not dialog.exec():
-            return
-        child = self.session.split_neighborhood(index, dialog.filter_value(), dialog.name_value())
-        self._after_split(child)
+        try:
+            if not dialog.exec():
+                return
+            child = self.session.split_neighborhood(index, dialog.filter_value(), dialog.name_value())
+            self._after_split(child)
+        finally:
+            # Parented to the main window, so free it (and its FilterEditor/histograms) now.
+            dialog.deleteLater()
 
     def _convert_adjustment(self, neighborhood: int, position: int) -> None:
         from .land_table import MULTIPLY, FlatRate

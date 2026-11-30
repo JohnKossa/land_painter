@@ -390,13 +390,20 @@ class FilterEditor(QWidget):
 
     def load(self, filt: Filter) -> None:
         for picker in self._terms:  # clear unconditionally (even the last card)
-            self._cards.removeWidget(picker.card)
-            picker.card.deleteLater()
+            self._discard_card(picker.card)
         self._terms = []
         for term in filt.terms:
             self._add_term(term)
         if not self._terms:  # a Filter always has ≥1 term, but never leave the editor empty
             self._add_term()
+
+    def _discard_card(self, card: QFrame) -> None:
+        # removeWidget only drops it from the layout; it keeps its parent and stays
+        # painted at its old spot until the deferred delete runs — a ghost behind the
+        # new card. setParent(None) detaches it from the view now; deleteLater frees it.
+        self._cards.removeWidget(card)
+        card.setParent(None)
+        card.deleteLater()
 
     # --- Term management -------------------------------------------------------
 
@@ -434,8 +441,7 @@ class FilterEditor(QWidget):
         if picker not in self._terms or len(self._terms) <= 1:
             return
         self._terms.remove(picker)
-        self._cards.removeWidget(picker.card)
-        picker.card.deleteLater()
+        self._discard_card(picker.card)
         self._relabel()
         self._term_changed()
 
@@ -602,8 +608,11 @@ class AdjustmentDialog(QDialog):
                 "sales (with prices) to measure residuals against.")
             return
         dialog = _CandidatesDialog(signals, self)
-        if dialog.exec() and dialog.chosen is not None:
-            self.filters.set_field(dialog.chosen)
+        try:
+            if dialog.exec() and dialog.chosen is not None:
+                self.filters.set_field(dialog.chosen)
+        finally:
+            dialog.deleteLater()
 
     def _guess(self) -> None:
         """Suggest the amount from the data.
@@ -976,8 +985,13 @@ class LandTablePanel(QWidget):
     def _add_adjustment(self) -> None:
         # The draft has no new adjustment yet, so it is the base for Guess.
         dialog = AdjustmentDialog(self.session, self._parcels, base_table=self.draft, parent=self)
-        if dialog.exec():
-            self._set_adjustments([*self.draft.adjustments, dialog.result_adjustment()])
+        try:
+            if dialog.exec():
+                self._set_adjustments([*self.draft.adjustments, dialog.result_adjustment()])
+        finally:
+            # Parented to a long-lived panel, so it would otherwise linger (with its
+            # FilterEditor and per-term histograms) until the main window closed.
+            dialog.deleteLater()
 
     def _edit_adjustment(self) -> None:
         row = self.adjustments.currentRow()
@@ -988,10 +1002,13 @@ class LandTablePanel(QWidget):
         base = LandTable(self.draft.unit, self.draft.rate, others)
         dialog = AdjustmentDialog(self.session, self._parcels, self.draft.adjustments[row],
                                   base_table=base, parent=self)
-        if dialog.exec():
-            adjustments = list(self.draft.adjustments)
-            adjustments[row] = dialog.result_adjustment()
-            self._set_adjustments(adjustments)
+        try:
+            if dialog.exec():
+                adjustments = list(self.draft.adjustments)
+                adjustments[row] = dialog.result_adjustment()
+                self._set_adjustments(adjustments)
+        finally:
+            dialog.deleteLater()
 
     def _adjustment_menu(self, pos) -> None:
         row = self.adjustments.rowAt(pos.y())
@@ -1023,8 +1040,12 @@ class LandTablePanel(QWidget):
         if row < 0 or self.draft is None:
             return
         adjustment = self.draft.adjustments[row]
-        AmenityCheckDialog(self.session, self.neighborhood, self.draft, adjustment,
-                           self.adjustments.item(row, 0).text(), parent=self).exec()
+        dialog = AmenityCheckDialog(self.session, self.neighborhood, self.draft, adjustment,
+                                    self.adjustments.item(row, 0).text(), parent=self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _remove_adjustment(self) -> None:
         row = self.adjustments.currentRow()

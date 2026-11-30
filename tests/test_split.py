@@ -185,6 +185,38 @@ def test_dialogs_build_conditions(qapp, session):
     assert split.name_value() == "Custom"  # an edited name is kept
 
 
+def test_editing_adjustment_leaves_no_ghost_card(qapp, session):
+    from land_painter.ui.land_table_panel import AdjustmentDialog, ConditionPicker
+
+    parcels = np.arange(10)
+    adjustment = Adjustment(zone(session, "C"), MULTIPLY, 1.5)
+    dialog = AdjustmentDialog(session, parcels, adjustment, base_table=LandTable("Area", FlatRate(2.0)))
+
+    # load() replaces the editor's initial blank term. The old card must be detached
+    # from the view immediately, not left parented (and painting) behind the new one.
+    # Checked synchronously, before any deferred-delete flush, so a lingering ghost shows.
+    assert len(dialog.filters.terms) == 1
+    assert len(dialog.filters.findChildren(ConditionPicker)) == 1
+
+
+def test_adjustment_dialog_is_freed_after_close(qapp, session, monkeypatch):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    from land_painter.ui.land_table_panel import AdjustmentDialog, LandTablePanel
+
+    panel = LandTablePanel(session)
+    panel._create()  # a draft land table, so the add-adjustment path is realistic
+    monkeypatch.setattr(AdjustmentDialog, "exec", lambda self: 0)  # reject at once, no modal loop
+
+    for _ in range(5):
+        panel._add_adjustment()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)  # flush the deleteLater()s
+
+    # None of the dialogs (nor their FilterEditors / histograms) remain parented to the panel.
+    assert panel.findChildren(AdjustmentDialog) == []
+
+
 def test_adjustment_dialog_and_conditions(qapp, session):
     from land_painter.ui.land_table_panel import AdjustmentDialog
 
