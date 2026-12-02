@@ -47,3 +47,8 @@ extend-immutable-calls = ["PySide6.QtCore.QModelIndex"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E731"]  # test helpers use short lambdas deliberately
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+]
