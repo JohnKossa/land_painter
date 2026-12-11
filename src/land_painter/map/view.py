@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QStandardPaths, QUrl, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, QStandardPaths, QUrl, QUrlQuery, Signal, Slot
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -14,6 +15,39 @@ from .scheme import SCHEME, AppSchemeHandler
 
 # Cap on the on-disk basemap tile cache. Tiles are small; this holds plenty.
 HTTP_CACHE_MAX_BYTES = 256 * 1024 * 1024  # 256 MB
+
+_shared: tuple[QWebEngineProfile, AppSchemeHandler] | None = None
+_view_ids = itertools.count(1)
+
+
+def _shared_profile() -> tuple[QWebEngineProfile, AppSchemeHandler]:
+    """The one web profile (and app:// handler) every map view uses.
+
+    A named profile is persistent (the default profile is off-the-record and caches
+    only in memory, so every launch would re-download every basemap tile). A disk
+    HTTP cache lets Chromium serve already-seen tiles straight from disk between
+    runs, keeping us within the shared Carto key's budget.
+
+    It must be shared: two live profiles with the same storage name contend for the
+    same on-disk data, and the second one's page never finishes loading. That is
+    what happens when a window is replaced (open session, change data sources),
+    since the new window's map starts before the old one is gone.
+    """
+    global _shared
+    if _shared is None:
+        profile = QWebEngineProfile("land_painter", QCoreApplication.instance())
+        cache_dir = Path(QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.CacheLocation)) / "web"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        profile.setCachePath(str(cache_dir))
+        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        profile.setHttpCacheMaximumSize(HTTP_CACHE_MAX_BYTES)
+        # Identify the app to basemap tile servers, as their usage policies ask.
+        profile.setHttpUserAgent(f"{profile.httpUserAgent()} LandPainter/0.1")
+        handler = AppSchemeHandler(profile)
+        profile.installUrlSchemeHandler(SCHEME, handler)
+        _shared = (profile, handler)
+    return _shared
 
 
 class MapBridge(QObject):
@@ -64,22 +98,10 @@ class MapView(QWebEngineView):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-        # A named profile is persistent (the default profile is off-the-record and
-        # caches only in memory, so every launch would re-download every basemap
-        # tile). A disk HTTP cache lets Chromium serve already-seen tiles straight
-        # from disk between runs, keeping us within the shared Carto key's budget.
-        self.profile = QWebEngineProfile("land_painter", self)
-        cache_dir = Path(QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.CacheLocation)) / "web"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        self.profile.setCachePath(str(cache_dir))
-        self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
-        self.profile.setHttpCacheMaximumSize(HTTP_CACHE_MAX_BYTES)
-        # Identify the app to basemap tile servers, as their usage policies ask.
-        self.profile.setHttpUserAgent(f"{self.profile.httpUserAgent()} LandPainter/0.1")
-
-        self.scheme_handler = AppSchemeHandler(self)
-        self.profile.installUrlSchemeHandler(SCHEME, self.scheme_handler)
+        self.profile, handler = _shared_profile()
+        self.view_id = str(next(_view_ids))
+        self.scheme_handler = handler.add_view(self.view_id)  # this view's app://data buffers
+        self.destroyed.connect(lambda *_, view=self.view_id: handler.remove_view(view))
 
         self.bridge = MapBridge(self)
         self._page = QWebEnginePage(self.profile, self)
@@ -89,4 +111,8 @@ class MapView(QWebEngineView):
         self._page.setWebChannel(self._channel)
 
     def start(self) -> None:
-        self.load(QUrl("app://map/index.html"))
+        url = QUrl("app://map/index.html")
+        query = QUrlQuery()
+        query.addQueryItem("view", self.view_id)  # map.js fetches its data from app://data/<view>/
+        url.setQuery(query)
+        self.load(url)

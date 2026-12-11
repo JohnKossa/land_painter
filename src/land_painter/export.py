@@ -77,7 +77,7 @@ def _field_name(key: str) -> tuple[str, str]:
 
 
 def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
-    model = session.neighborhoods
+    model, dataset = session.neighborhoods, session.dataset
     paths = neighborhood_paths(model)
     counts = np.bincount(model.assignment, minlength=len(model.neighborhoods))
     tables, adjustments = [], []
@@ -99,7 +99,7 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
             # compound (AND) filter they are left null and the full, human-readable
             # ``condition`` string carries every term.
             term = adj.condition.terms[0] if len(adj.condition.terms) == 1 else None
-            column, source = _field_name(term.field) if term else (None, None)
+            column, source = _field_name(dataset.config.resolve_field(term.field)) if term else (None, None)
             adjustments.append({
                 "neighborhood": nb.name,
                 "neighborhood_path": paths[i],
@@ -113,6 +113,9 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
                 "condition": adj.condition.describe(lambda key: _field_name(key)[0]),
                 "effect": adj.kind,
                 "amount": adj.amount,
+                # Per-unit additions: the amount is per unit of this field, above the threshold.
+                "per_unit_of": dataset.field_label(adj.per) if adj.per is not None else None,
+                "above": adj.above if adj.per is not None else None,
             })
     table_schema = {"neighborhood": pl.String, "neighborhood_path": pl.String, "parent": pl.String,
                     "parcels": pl.Int64, "unit_of_measure": pl.String, "rate_model": pl.String,
@@ -120,7 +123,7 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
     adjustment_schema = {"neighborhood": pl.String, "neighborhood_path": pl.String, "order": pl.Int64,
                          "name": pl.String, "field": pl.String, "field_source": pl.String, "operator": pl.String,
                          "value": pl.Float64, "values": pl.String, "condition": pl.String, "effect": pl.String,
-                         "amount": pl.Float64}
+                         "amount": pl.Float64, "per_unit_of": pl.String, "above": pl.Float64}
     return (pl.DataFrame(tables, schema=table_schema, orient="row"),
             pl.DataFrame(adjustments, schema=adjustment_schema, orient="row"))
 

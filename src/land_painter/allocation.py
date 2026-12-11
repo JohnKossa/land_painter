@@ -18,6 +18,12 @@ market $ shows whether the amenity is over- or under-valued overall.
 Fixed effects are fitted by demeaning within neighborhood (equivalent to one
 dummy per neighborhood). Controls enter as ln(x) when every value in the
 sample is positive, otherwise linearly (e.g. an age that can be 0).
+
+Per unit: given a counted quantity per parcel (e.g. front feet, or acres over a
+threshold), each dollar premium is also expressed per unit, divided by the mean
+quantity on the amenity sales. If the premium grows linearly with the quantity,
+the average premium is rate × mean quantity, so this recovers the rate. It's
+what to compare a per-unit adjustment's amount against.
 """
 
 from __future__ import annotations
@@ -54,6 +60,13 @@ class AmenityCheck:
     land: Premium | None = None
     building: Premium | None = None  # None without a depreciated cost
     problem: str | None = None  # why nothing could be estimated
+    mean_quantity: float | None = None  # mean counted quantity on the amenity sales (per-unit view)
+
+    def per_unit(self, dollars: float | None) -> float | None:
+        """A dollar premium per unit of the counted quantity; None without a positive mean quantity."""
+        if dollars is None or not self.mean_quantity or self.mean_quantity <= 0:
+            return None
+        return dollars / self.mean_quantity
 
     @property
     def assessed_dollars(self) -> float | None:
@@ -104,11 +117,14 @@ def _premium(level: np.ndarray, X: np.ndarray, groups: np.ndarray, n_groups: int
 
 
 def amenity_allocation(session, condition: Condition | Filter, parcel_mask: np.ndarray,
-                       controls: dict[str, np.ndarray], land: np.ndarray | None = None) -> AmenityCheck:
+                       controls: dict[str, np.ndarray], land: np.ndarray | None = None,
+                       quantity: np.ndarray | None = None) -> AmenityCheck:
     """Run the check on the improved sales of the parcels in ``parcel_mask``.
 
     ``controls`` maps a label to a per-parcel array (NaN where missing).
     ``land`` overrides the session's land values (e.g. a draft table's preview).
+    ``quantity`` is an optional per-parcel counted quantity (missing already as 0)
+    for expressing the premiums per unit.
     Fixed effects use the parcels' current neighborhoods.
     """
     dataset = session.dataset
@@ -132,6 +148,8 @@ def amenity_allocation(session, condition: Condition | Filter, parcel_mask: np.n
     amenity = Filter.of(condition).mask(p, dataset.characteristic).astype(float)
 
     result = AmenityCheck(len(chosen), int(amenity.sum()))
+    if quantity is not None and result.n_amenity:
+        result.mean_quantity = float(np.mean(quantity[p][amenity == 1]))
     if result.n_sales == 0:
         needs = "a land value" + (", a depreciated cost" if has_cost else "") + " and every chosen control"
         result.problem = f"No usable improved sales with {needs}."

@@ -13,3 +13,4 @@ dist/
 # Code-signing material — never commit certs/keys. Keep the dir (and its README) tracked.
 /cert/*
 !/cert/README.md
+/cert/

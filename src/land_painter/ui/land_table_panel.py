@@ -6,11 +6,15 @@ undoable action (so typing a rate does not fill the undo history).
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QAbstractSpinBox,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QDialog,
@@ -39,8 +43,29 @@ from PySide6.QtWidgets import (
 
 from ..data.config import CONTINUOUS
 from ..format import money
-from ..land_table import ADD, IN, LOT, MULTIPLY, OPS, Adjustment, Condition, Filter, FlatRate, LandTable, evaluate
-from ..metrics import ResidualSignal, compute, per_unit_land_evidence, residual_signal
+from ..land_table import (
+    ADD,
+    IN,
+    LOT,
+    MULTIPLY,
+    OPS,
+    Adjustment,
+    Condition,
+    Filter,
+    FlatRate,
+    LandTable,
+    evaluate,
+    excess_quantity,
+)
+from ..metrics import (
+    KNOWN_GOOD_WEIGHT,
+    PerUnitFit,
+    ResidualSignal,
+    compute,
+    per_unit_fit,
+    per_unit_land_evidence,
+    residual_signal,
+)
 from ..session import Session
 from .colors import MUTED
 from .histogram_slider import HistogramSlider
@@ -539,17 +564,38 @@ class AdjustmentDialog(QDialog):
         self.rank.setEnabled(base_table is not None)
         self.multiply = QRadioButton("Multiply the unit-of-measure value by")
         self.add = QRadioButton("Add a fixed amount ($)")
+        self.add_per = QRadioButton("Add an amount per unit ($)")
         kind_group = QButtonGroup(self)
         kind_group.addButton(self.multiply)
         kind_group.addButton(self.add)
+        kind_group.addButton(self.add_per)
         self.multiply.setChecked(True)
         self.amount = QDoubleSpinBox()
         self.amount.setRange(-1e12, 1e12)
         self.amount.setDecimals(4)
         self.amount.setValue(1.0)
+        # Per-unit additions: which numeric field to count, and an optional threshold.
+        self._numeric = dict(session.dataset.numeric_fields())
+        self.per_label = QLabel("per")
+        self.per = QComboBox()
+        for key, label in self._numeric.items():
+            self.per.addItem(label, key)
+        self.add_per.setEnabled(bool(self._numeric))
+        if not self._numeric:
+            self.add_per.setToolTip("Needs a mapped unit of measure or a Continuous characteristic.")
+        self.use_above = QCheckBox()
+        self.above = QDoubleSpinBox()
+        self.above.setRange(0, 1e12)
+        self.above.setDecimals(4)
+        self.above.setEnabled(False)
+        self.per_info = QLabel()
+        self.per_info.setWordWrap(True)
         self.guess = QPushButton("Guess")
-        self.guess.setToolTip("Set the amount so the matched parcels' median land value\n"
-                              "matches the median of the rest of the neighborhood.")
+        self.guess.setToolTip("Suggest the amount from the data:\n"
+                              "- multiply: calibrate the matched parcels' per-unit value to their sales\n"
+                              "- fixed amount: align the matched parcels' median with the rest\n"
+                              "- per unit: best-fit slope of the table's residual on the counted quantity\n"
+                              f"  (known-good sales weigh {KNOWN_GOOD_WEIGHT:g}x)")
         self.guess.clicked.connect(self._guess)
         self.guess.setEnabled(base_table is not None)
         self.guess_info = QLabel()
@@ -562,10 +608,20 @@ class AdjustmentDialog(QDialog):
         form.addRow("", self.rank)
         form.addRow("Effect:", self.multiply)
         form.addRow("", self.add)
+        form.addRow("", self.add_per)
         amount_row = QHBoxLayout()
         amount_row.addWidget(self.amount, 1)
+        amount_row.addWidget(self.per_label)
+        amount_row.addWidget(self.per, 1)
         amount_row.addWidget(self.guess)
         form.addRow("Amount:", amount_row)
+        self.above_row = QWidget()
+        above_layout = QHBoxLayout(self.above_row)
+        above_layout.setContentsMargins(0, 0, 0, 0)
+        above_layout.addWidget(self.use_above)
+        above_layout.addWidget(self.above, 1)
+        form.addRow("", self.above_row)
+        form.addRow("", self.per_info)
         form.addRow("", self.guess_info)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._accept)
@@ -577,17 +633,88 @@ class AdjustmentDialog(QDialog):
 
         self.filters.changed.connect(self._condition_changed)
         self.multiply.toggled.connect(self._kind_changed)
+        self.add_per.toggled.connect(self._kind_changed)
+        self.per.currentIndexChanged.connect(self._per_changed)
+        self.use_above.toggled.connect(self._per_changed)
+        self.above.valueChanged.connect(self._update_per_info)
+        self.amount.valueChanged.connect(self._update_per_info)
 
         if adjustment is not None and self.filters.available:
             self.filters.load(adjustment.condition)
-            (self.multiply if adjustment.kind == MULTIPLY else self.add).setChecked(True)
+            if adjustment.kind == MULTIPLY:
+                self.multiply.setChecked(True)
+            elif adjustment.per is not None and adjustment.per in self._numeric:
+                self.add_per.setChecked(True)
+                self.per.setCurrentIndex(self.per.findData(adjustment.per))
+                self.use_above.setChecked(adjustment.above > 0)
+                self.above.setValue(adjustment.above)
+            else:
+                self.add.setChecked(True)
             self.amount.setValue(adjustment.amount)
             self.name.setText(adjustment.name)
+        self._per_changed()
+        self._kind_changed()
         self._condition_changed()
 
     def _kind_changed(self) -> None:
         if self.multiply.isChecked() and self.amount.value() == 0:
             self.amount.setValue(1.0)
+        per_unit = self.add_per.isChecked()
+        for w in (self.per_label, self.per, self.above_row, self.per_info):
+            w.setVisible(per_unit)
+        self.guess_info.clear()  # an earlier guess was for another kind
+        self._update_per_info()
+
+    # --- Per-unit additions ------------------------------------------------------------------
+
+    def _per_key(self) -> str | None:
+        return self.per.currentData() if self.add_per.isChecked() else None
+
+    def _per_name(self) -> str:
+        return self.per.currentText().lower()
+
+    def _threshold(self) -> float:
+        return self.above.value() if self.use_above.isChecked() else 0.0
+
+    def _per_changed(self) -> None:
+        self.use_above.setText(f"Only count {self._per_name()} above")
+        self.above.setEnabled(self.use_above.isChecked())
+        self.guess_info.clear()
+        self._update_per_info()
+
+    def _update_per_info(self) -> None:
+        """Spell out what the per-unit addition does, with worked examples from the matched parcels."""
+        if not self.add_per.isChecked() or self._per_key() is None:
+            return
+        name, amount, above = self._per_name(), self.amount.value(), self._threshold()
+        rule = (f"Adds {money(amount)} for each unit of {name} over {above:g}." if above
+                else f"Adds {money(amount)} for each unit of {name}.")
+        lines = [rule]
+        if self.filters.complete:
+            matched = self.filter_value().mask(self._parcels, self._session.dataset.characteristic)
+            values = self._session.dataset.characteristic(self._per_key())[self._parcels[matched]].astype(float)
+            present = np.sort(values[~np.isnan(values)])
+            examples = []
+            if above:
+                over, under = present[present > above], present[present <= above]
+                if len(over):
+                    examples.append(over[len(over) // 2])  # a typical parcel that gets the add-on
+                if len(under):
+                    examples.append(under[-1])  # the closest one that doesn't
+            elif len(present):
+                examples.append(present[len(present) // 2])
+            if examples:
+                parts = [f"{v:,.4g} {name} gets {money(float(amount * excess_quantity(v, above)))}"
+                         for v in examples]
+                lines.append("e.g. a parcel with " + "; one with ".join(parts) + ".")
+            missing = len(values) - len(present)
+            if missing:
+                lines.append(f"{missing:,} matched parcel{'s have' if missing != 1 else ' has'} no {name} "
+                             "and get no add-on.")
+            if self._per_key() in self.filter_value().fields and not above:
+                lines.append(f"Tip: the filter already limits this by {name}, but every unit of it counts. "
+                             "If only the part above a level should count, use the threshold instead.")
+        self.per_info.setText("<br>".join(lines))
 
     def filter_value(self) -> Filter:
         return self.filters.filter_value()
@@ -596,6 +723,7 @@ class AdjustmentDialog(QDialog):
         self._ok.setEnabled(self.filters.complete)
         self.guess.setEnabled(self._base_table is not None and self.filters.complete)
         self.guess_info.clear()  # any earlier guess no longer matches this condition
+        self._update_per_info()
 
     def _rank_candidates(self) -> None:
         """Screen every field by how strongly it tracks the table's residuals, and let the
@@ -624,6 +752,9 @@ class AdjustmentDialog(QDialog):
         their market per-unit value (vacant price/units and improved land
         residuals), so the multiplier reflects proportional, size-normalised
         evidence rather than raw land values.
+
+        Per unit: the weighted best-fit slope of the matched sales' dollar
+        residual on the counted quantity (see ``metrics.per_unit_fit``).
         """
         if self._base_table is None:
             return
@@ -637,8 +768,26 @@ class AdjustmentDialog(QDialog):
 
         if self.multiply.isChecked():
             self._guess_multiplier(land, units, matched)
+        elif self.add_per.isChecked():
+            self._guess_per_unit(matched)
         else:
             self._guess_addition(land, matched)
+
+    def _guess_per_unit(self, matched: np.ndarray) -> None:
+        fit = per_unit_fit(self._session, self._parcels[matched], self._base_table, self._per_key(),
+                           self._threshold())
+        if not isinstance(fit, PerUnitFit):
+            self.guess_info.setText(fit)
+            return
+        self.amount.setValue(fit.slope)
+        good = f", {fit.n_known_good:,} known good" if fit.n_known_good else ""
+        text = (f"Best-fit slope of the table's residual on {self._per_name()} — "
+                f"{fit.n:,} sales{good} · R² {fit.r2:.2f}")
+        if fit.large_intercept:
+            text += (f"<br>The matched parcels also run about {money(abs(fit.intercept))} "
+                     f"{'low' if fit.intercept > 0 else 'high'} overall, apart from {self._per_name()} — "
+                     "consider a flat adjustment too.")
+        self.guess_info.setText(text)
 
     def _guess_addition(self, land: np.ndarray, matched: np.ndarray) -> None:
         matched_lv = land[matched][~np.isnan(land[matched])]
@@ -682,8 +831,10 @@ class AdjustmentDialog(QDialog):
         self.accept()
 
     def result_adjustment(self) -> Adjustment:
+        per = self._per_key()
         return Adjustment(self.filter_value(), MULTIPLY if self.multiply.isChecked() else ADD,
-                          self.amount.value(), self.name.text().strip())
+                          self.amount.value(), self.name.text().strip(),
+                          per, self._threshold() if per is not None else 0.0)
 
 
 # --- Split by filter ---------------------------------------------------------------------------
@@ -746,6 +897,56 @@ class SplitDialog(QDialog):
 # --- Panel -------------------------------------------------------------------------------------
 
 
+PREVIEW_DELAY_MS = 150  # settle time before an inline amount edit recomputes the draft preview
+
+
+def effect_text(adjustment: Adjustment, label_for) -> str:
+    """The Effect column beside an inline amount: the operator and, for per-unit
+    additions, what the amount is per (e.g. "+ $ / front foot over 50")."""
+    if adjustment.kind == MULTIPLY:
+        return "×"
+    if adjustment.per is None:
+        return "+ $"
+    text = f"+ $ / {label_for(adjustment.per).lower()}"
+    return text + (f" over {adjustment.above:g}" if adjustment.above else "")
+
+
+class AmountSpinBox(QDoubleSpinBox):
+    """An adjustment amount edited in place in the adjustments table.
+
+    Multipliers step by 0.01; dollar amounts step adaptively (about a tenth of the
+    value's leading digit), so arrows nudge $10 and $25,000 alike. The mouse wheel
+    only acts once the box has focus, so scrolling the panel never changes an amount.
+    """
+
+    focused = Signal()
+
+    def __init__(self, adjustment: Adjustment, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFrame(False)
+        self.setRange(-1e12, 1e12)
+        self.setGroupSeparatorShown(True)
+        self.setAlignment(Qt.AlignmentFlag.AlignRight)
+        if adjustment.kind == MULTIPLY:
+            self.setDecimals(4)
+            self.setSingleStep(0.01)
+        else:
+            self.setDecimals(2)
+            self.setStepType(QAbstractSpinBox.StepType.AdaptiveDecimalStepType)
+        self.setValue(adjustment.amount)
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()  # let the table / panel scroll instead
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.focused.emit()
+
+
 class LandTablePanel(QWidget):
     neighborhoodChosen = Signal(int)
     applyRequested = Signal(int, object)  # neighborhood, LandTable | None
@@ -791,8 +992,8 @@ class LandTablePanel(QWidget):
         form.addRow("Rate model:", QLabel("Flat rate"))
         form.addRow("Rate:", rate_row)
 
-        self.adjustments = QTableWidget(0, 3)
-        self.adjustments.setHorizontalHeaderLabels(["Applies where", "Effect", "Parcels"])
+        self.adjustments = QTableWidget(0, 4)
+        self.adjustments.setHorizontalHeaderLabels(["Applies where", "Effect", "Amount", "Parcels"])
         self.adjustments.horizontalHeader().setStretchLastSection(False)
         header = self.adjustments.horizontalHeader()
         header.setSectionResizeMode(0, header.ResizeMode.Stretch)
@@ -867,6 +1068,12 @@ class LandTablePanel(QWidget):
 
         self.unit.currentIndexChanged.connect(self._edited)
         self.rate.valueChanged.connect(self._edited)
+        # Inline amount edits update the draft at once but recompute the (costly) preview
+        # only once the value settles, so holding an arrow key stays responsive.
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(PREVIEW_DELAY_MS)
+        self._preview_timer.timeout.connect(self._update_state)
         self.show_neighborhood(0)
 
     # --- State ---------------------------------------------------------------------------------
@@ -924,20 +1131,29 @@ class LandTablePanel(QWidget):
         labels = {key: label for key, label, _ in self.session.dataset.filter_fields()}
 
         def label_for(key: str) -> str:
-            return labels.get(key, key.split("::", 1)[-1])
+            return labels.get(self.session.dataset.config.resolve_field(key), key.split("::", 1)[-1])
 
         self.adjustments.setRowCount(len(table.adjustments))
         for r, adj in enumerate(table.adjustments):
             where = adj.condition.describe(label_for)
             n = int(adj.condition.mask(self._parcels, self.session.dataset.characteristic).sum())
-            for c, text in enumerate([f"{adj.name}: {where}" if adj.name else where, adj.describe(), f"{n:,}"]):
+            effect = effect_text(adj, self.session.dataset.field_label)
+            for c, text in ((0, f"{adj.name}: {where}" if adj.name else where), (1, effect), (2, ""),
+                            (3, f"{n:,}")):
                 item = QTableWidgetItem(text)
                 item.setToolTip(where)
                 self.adjustments.setItem(r, c, item)
-        self.adjustments.resizeColumnToContents(1)
-        self.adjustments.resizeColumnToContents(2)
+            spin = AmountSpinBox(adj)
+            spin.setToolTip("Type or use the arrow keys to tweak; the draft preview below updates as you go.")
+            spin.valueChanged.connect(lambda value, row=r: self._amount_edited(row, value))
+            spin.focused.connect(lambda row=r: self.adjustments.selectRow(row))
+            self.adjustments.setCellWidget(r, 2, spin)
+        for c in (1, 2, 3):
+            self.adjustments.resizeColumnToContents(c)
+        self.adjustments.setColumnWidth(2, max(self.adjustments.columnWidth(2), 110))
 
     def _update_state(self) -> None:
+        self._preview_timer.stop()  # whatever was pending is covered by this refresh
         table = self.draft
         if table is not None:
             self.per_unit.setText("per lot" if table.unit == LOT else f"per unit of {table.unit.lower()}")
@@ -967,6 +1183,19 @@ class LandTablePanel(QWidget):
             return
         self.draft = LandTable(self.unit.currentText(), FlatRate(self.rate.value()), self.draft.adjustments)
         self._update_state()
+
+    def _amount_edited(self, row: int, value: float) -> None:
+        """An inline amount edit: change the draft in place, without rebuilding the table
+        (which would destroy the spin box being typed in), then preview after a pause."""
+        if self.draft is None or not 0 <= row < len(self.draft.adjustments):
+            return
+        adjustments = list(self.draft.adjustments)
+        adjustments[row] = replace(adjustments[row], amount=value)
+        self.draft = LandTable(self.draft.unit, self.draft.rate, tuple(adjustments))
+        self.apply_button.setEnabled(self.dirty)
+        self.revert_button.setEnabled(self.dirty)
+        self.children_button.setEnabled(not self.dirty)
+        self._preview_timer.start()
 
     def _set_adjustments(self, adjustments: list[Adjustment]) -> None:
         self.draft = LandTable(self.draft.unit, self.draft.rate, tuple(adjustments))

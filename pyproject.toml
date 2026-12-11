@@ -34,7 +34,8 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["src/land_painter/map/assets/vendor"]
+# Notebooks use compact plotting idioms (semicolons, inline statements) by design.
+extend-exclude = ["src/land_painter/map/assets/vendor", "landslam/notebooks"]
 
 [tool.ruff.lint]
 # pycodestyle, pyflakes, isort, pyupgrade, bugbear, comprehensions, simplify
@@ -51,4 +52,13 @@ extend-immutable-calls = ["PySide6.QtCore.QModelIndex"]
 [dependency-groups]
 dev = [
     "pyinstaller>=6.22.3",
+]
+# Standalone land-valuation solver (landslam/), not part of the Land Painter runtime.
+graphslam = [
+    "scipy>=1.18",
+    "pytest>=8",
+    "matplotlib>=3.11.2",
+    "ipykernel>=7.4.0",
+    "nbconvert>=7.17.2",
+    "nbformat>=5.11.1",
 ]

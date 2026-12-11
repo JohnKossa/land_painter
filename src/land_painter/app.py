@@ -169,6 +169,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         action(file_menu, "&Save Session", self._save, QKeySequence.StandardKey.Save)
         action(file_menu, "Save Session &As…", self._save_as, QKeySequence.StandardKey.SaveAs)
         file_menu.addSeparator()
+        action(file_menu, "&Data Sources…", self._data_sources)
         action(file_menu, "&Export…", self._export, QKeySequence("Ctrl+E"))
         file_menu.addSeparator()
         action(file_menu, "E&xit", QApplication.closeAllWindows, QKeySequence.StandardKey.Quit)
@@ -436,12 +437,13 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         adjustment = table.adjustments[position]
         n = len(self.session.matching_parcels(neighborhood, adjustment.condition))
         where = self.session.describe_condition(adjustment.condition)
+        effect = adjustment.describe(self.session.dataset.field_label)
         if adjustment.kind == MULTIPLY and isinstance(table.rate, FlatRate):
             rate = table.rate.rate
-            table_text = (f"Its land table copies {parent.name}'s, with the {adjustment.describe()} adjustment folded "
+            table_text = (f"Its land table copies {parent.name}'s, with the {effect} adjustment folded "
                           f"into the rate (${rate:,.4g} → ${rate * adjustment.amount:,.4g}).")
         else:
-            table_text = (f"Its land table copies {parent.name}'s, keeping the {adjustment.describe()} adjustment "
+            table_text = (f"Its land table copies {parent.name}'s, keeping the {effect} adjustment "
                           "(it applies to every parcel there).")
         message = (f"Moves the {n:,} parcels directly in {parent.name} where {where} into a new child "
                    f"neighborhood. {table_text} The adjustment is removed from {parent.name}. "

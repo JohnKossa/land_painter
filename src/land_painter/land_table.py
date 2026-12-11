@@ -6,8 +6,14 @@ A land table has a single unit of measure, a rate model, and adjustments:
 
 Multipliers apply only to the value implied by the unit of measure; additions
 are applied after all multiplications. Each adjustment targets the parcels
-matching one condition on a characteristic: a comparison for continuous
-fields, or a set of values for categorical (and yes/no) fields.
+matching a filter on characteristics: comparisons for continuous fields, or a
+set of values for categorical (and yes/no) fields.
+
+An addition is either a flat amount, or an amount *per unit* of a numeric field
+(a mapped unit of measure or a continuous characteristic), optionally counting
+only the quantity above a threshold — e.g. "+$10 per front foot" on a per-lot
+table, or "+$5,000 per acre over 1 acre" for excess land. A missing quantity
+counts as zero, so a gap in the data drops the add-on instead of the land value.
 
 Land tables are immutable, so a child neighborhood can share its parent's
 table object; editing produces a new table.
@@ -25,6 +31,7 @@ LOT = "Lot"  # every parcel is exactly 1 lot
 OPS = (">", ">=", "<", "<=", "=", "≠")
 IN = "in"
 MULTIPLY, ADD = "multiply", "add"
+UNIT_PREFIX = "unit:"  # field keys for mapped units of measure (matches data.config.unit_field)
 
 
 @dataclass(frozen=True)
@@ -99,30 +106,69 @@ class Filter:
         return condition if isinstance(condition, cls) else cls((condition,))
 
 
+def default_field_label(key: str) -> str:
+    """A readable name for a field key when no dataset label is at hand:
+    the column of a "path::column" characteristic, or the name of a "unit:<name>" unit."""
+    if key.startswith(UNIT_PREFIX):
+        return key[len(UNIT_PREFIX):]
+    return key.split("::", 1)[-1]
+
+
+def excess_quantity(values: np.ndarray, above: float) -> np.ndarray:
+    """The quantity a per-unit addition counts: ``max(value − above, 0)``, missing as 0."""
+    x = np.nan_to_num(np.asarray(values, dtype=float), nan=0.0)
+    return np.maximum(x - above, 0.0)
+
+
 @dataclass(frozen=True)
 class Adjustment:
     condition: Filter  # a bare Condition is accepted and wrapped (see __post_init__)
     kind: str  # MULTIPLY or ADD
     amount: float
     name: str = ""
+    # Additions only: when set, the addition is ``amount`` per unit of this numeric
+    # field (a characteristic or "unit:<name>" key), counting only the quantity
+    # above ``above``. None is a flat addition.
+    per: str | None = None
+    above: float = 0.0
 
     def __post_init__(self) -> None:
         if isinstance(self.condition, Condition):
             object.__setattr__(self, "condition", Filter((self.condition,)))
+        if self.per is not None and self.kind != ADD:
+            raise ValueError("Only an addition can be per unit")
+        if self.per is None and self.above:
+            raise ValueError("A threshold needs a per-unit field")
 
-    def describe(self) -> str:
+    def describe(self, label_for: Callable[[str], str] = default_field_label) -> str:
         if self.kind == MULTIPLY:
             return f"× {self.amount:g}"
-        return f"{'+' if self.amount >= 0 else '−'} ${abs(self.amount):,.2f}"
+        text = f"{'+' if self.amount >= 0 else '−'} ${abs(self.amount):,.2f}"
+        if self.per is not None:
+            text += f"/{label_for(self.per)}"
+            if self.above:
+                text += f" over {self.above:g}"
+        return text
+
+    def added(self, parcels: np.ndarray, field_data: Callable[[str], np.ndarray]) -> np.ndarray:
+        """The amount this addition adds to each of ``parcels`` (ignoring the filter)."""
+        if self.per is None:
+            return np.full(len(parcels), self.amount)
+        return self.amount * excess_quantity(field_data(self.per)[parcels], self.above)
 
     def to_dict(self) -> dict:
-        return {"condition": self.condition.to_dict(), "kind": self.kind, "amount": self.amount, "name": self.name}
+        d = {"condition": self.condition.to_dict(), "kind": self.kind, "amount": self.amount, "name": self.name}
+        if self.per is not None:
+            d |= {"per": self.per, "above": self.above}
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> Adjustment:
         # Filter.from_dict reads both the new {"terms": [...]} shape and the legacy
         # single-condition dict, so sessions saved before AND conditions still load.
-        return cls(Filter.from_dict(d["condition"]), d["kind"], d["amount"], d.get("name", ""))
+        # Sessions saved before per-unit additions have no "per"/"above": flat.
+        return cls(Filter.from_dict(d["condition"]), d["kind"], d["amount"], d.get("name", ""),
+                   d.get("per"), d.get("above", 0.0))
 
 
 # --- Rate models -------------------------------------------------------------------
@@ -189,7 +235,7 @@ def components(table: LandTable, units: np.ndarray, field_data: Callable[[str], 
         if adjustment.kind == MULTIPLY:
             multiplier[matched] *= adjustment.amount
         else:
-            addition[matched] += adjustment.amount
+            addition[matched] += adjustment.added(parcels[matched], field_data)
     return table.rate.value(units), multiplier, addition
 
 

@@ -108,3 +108,17 @@ def test_opposite_signs_have_no_share(tmp_path):
     session, condition, controls = make_session(tmp_path, golf, market=-0.1, building=-0.2)
     r = amenity_allocation(session, condition, everything(), controls)
     assert r.building.dollars < 0 < r.land.dollars and r.building_share is None
+
+
+def test_per_unit_divides_by_mean_quantity_on_amenity_sales(tmp_path):
+    golf = np.arange(N) % 3 == 0
+    session, condition, controls = make_session(tmp_path, golf)
+    quantity = np.where(golf, 40.0, 7.0)  # only the amenity sales' quantity matters
+    quantity[0] = 70.0  # amenity sales: one at 70, the rest at 40
+    r = amenity_allocation(session, condition, everything(), controls, quantity=quantity)
+    expected_mean = (70.0 + 40.0 * (golf.sum() - 1)) / golf.sum()
+    assert r.mean_quantity == pytest.approx(expected_mean)
+    assert r.per_unit(r.market.dollars) == pytest.approx(r.market.dollars / expected_mean)
+    assert r.per_unit(None) is None
+    # Without a quantity there's no per-unit view.
+    assert amenity_allocation(session, condition, everything(), controls).per_unit(r.market.dollars) is None

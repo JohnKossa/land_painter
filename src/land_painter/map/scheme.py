@@ -36,23 +36,43 @@ def register_scheme() -> None:
     QWebEngineUrlScheme.registerScheme(scheme)
 
 
-class AppSchemeHandler(QWebEngineUrlSchemeHandler):
-    def __init__(self, parent=None):
-        super().__init__(parent)
+class ViewData:
+    """The data buffers one map view serves, at ``app://data/<view>/<name>``."""
+
+    def __init__(self, view: str):
+        self.view = view
         self._data: dict[str, Callable[[], bytes]] = {}
 
     def provide(self, name: str, provider: Callable[[], bytes]) -> None:
         self._data[name] = provider
 
+
+class AppSchemeHandler(QWebEngineUrlSchemeHandler):
+    """Serves ``app://`` for every map view. There is one per (shared) web profile, so data
+    is namespaced by view: several windows can be open at once, e.g. while one replaces another."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._views: dict[str, ViewData] = {}
+
+    def add_view(self, view: str) -> ViewData:
+        self._views[view] = ViewData(view)
+        return self._views[view]
+
+    def remove_view(self, view: str) -> None:
+        self._views.pop(view, None)
+
     def requestStarted(self, job: QWebEngineUrlRequestJob) -> None:
         url = job.requestUrl()
         host, path = url.host(), url.path().lstrip("/")
+        result = None
         if host == "map":
             result = self._asset(path)
-        elif host == "data" and path in self._data:
-            result = (self._data[path](), "application/octet-stream")
-        else:
-            result = None
+        elif host == "data":
+            view, _, name = path.partition("/")
+            data = self._views.get(view)
+            if data is not None and name in data._data:
+                result = (data._data[name](), "application/octet-stream")
         if result is None:
             job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
             return

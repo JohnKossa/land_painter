@@ -99,6 +99,32 @@ def _name(path: str) -> str:
     return Path(path).name
 
 
+CHARACTERISTIC_COLUMNS = ["Column", "File", "Stored as", "Distinct", "Missing", "Use as", "Why review"]
+
+
+def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kinds: dict[str, str]) -> None:
+    """Fill ``table`` (CHARACTERISTIC_COLUMNS) with one row per profiled column and a "Use as"
+    choice that writes into ``kinds`` (keyed "path::column"; unset keys get the suggestion)."""
+    table.setRowCount(len(profiles))
+    for r, p in enumerate(profiles):
+        kinds.setdefault(p.config_key, p.suggested)
+        for c, text in enumerate([p.ref.column, _name(p.ref.file), p.storage, f"{p.distinct:,}",
+                                  f"{p.missing:,}"]):
+            table.setItem(r, c, QTableWidgetItem(text))
+        combo = QComboBox()
+        for kind in CHARACTERISTIC_KINDS:
+            combo.addItem(KIND_LABELS[kind], kind)
+        combo.setCurrentIndex(combo.findData(kinds[p.config_key]))
+        combo.currentIndexChanged.connect(
+            lambda _, key=p.config_key, cb=combo: kinds.__setitem__(key, cb.currentData()))
+        table.setCellWidget(r, 5, combo)
+        note = QTableWidgetItem(p.review or "")
+        if p.review:
+            note.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
+        table.setItem(r, 6, note)
+    table.resizeColumnsToContents()
+
+
 # --- Small widgets ---------------------------------------------------------------------
 
 
@@ -563,9 +589,8 @@ class ReviewPage(QWizardPage):
         self.fields.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.fields.verticalHeader().setVisible(False)
 
-        self.characteristics = QTableWidget(0, 7)
-        self.characteristics.setHorizontalHeaderLabels(["Column", "File", "Stored as", "Distinct", "Missing",
-                                                        "Use as", "Why review"])
+        self.characteristics = QTableWidget(0, len(CHARACTERISTIC_COLUMNS))
+        self.characteristics.setHorizontalHeaderLabels(CHARACTERISTIC_COLUMNS)
         self.characteristics.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.characteristics.verticalHeader().setVisible(False)
         self.only_review = QCheckBox("Only show columns that need review")
@@ -773,26 +798,7 @@ class ReviewPage(QWizardPage):
     # Characteristics ----------------------------------------------------------------------------
 
     def _show_characteristics(self) -> None:
-        table = self.characteristics
-        table.setRowCount(len(self.profiles))
-        kinds = self.config.characteristic_kinds
-        for r, p in enumerate(self.profiles):
-            kinds.setdefault(p.config_key, p.suggested)
-            for c, text in enumerate([p.ref.column, _name(p.ref.file), p.storage, f"{p.distinct:,}",
-                                      f"{p.missing:,}"]):
-                table.setItem(r, c, QTableWidgetItem(text))
-            combo = QComboBox()
-            for kind in CHARACTERISTIC_KINDS:
-                combo.addItem(KIND_LABELS[kind], kind)
-            combo.setCurrentIndex(combo.findData(kinds[p.config_key]))
-            combo.currentIndexChanged.connect(
-                lambda _, key=p.config_key, cb=combo: kinds.__setitem__(key, cb.currentData()))
-            table.setCellWidget(r, 5, combo)
-            note = QTableWidgetItem(p.review or "")
-            if p.review:
-                note.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
-            table.setItem(r, 6, note)
-        table.resizeColumnsToContents()
+        show_characteristics(self.characteristics, self.profiles, self.config.characteristic_kinds)
         self._filter_characteristics()
 
     def _filter_characteristics(self) -> None:

@@ -203,22 +203,58 @@ class Session:
         config = config or read_config(path)
         dataset = build_dataset(config)
         journal = Journal.open(path)
+        session = cls._replay(dataset, journal)
+        journal.set("import_config", config.to_json())
+        return session
+
+    def rebuild(self, config: ImportConfig) -> Session:
+        """A new session over the same journal with data rebuilt from ``config`` — e.g. with a
+        parcel attribute file added or replaced. The parcels and sales must be unchanged.
+
+        Nothing is changed if this raises: this session stays usable and the stored import
+        configuration is updated only once the rebuilt session has replayed every action.
+        """
+        session = self._replay(build_dataset(config), self.journal)
+        self.journal.set("import_config", config.to_json())
+        return session
+
+    @classmethod
+    def _replay(cls, dataset: Dataset, journal: Journal) -> Session:
+        """Check ``dataset`` is the one ``journal`` was recorded against, then replay it."""
         if fingerprint(dataset.layer.keys) != journal.get("parcel_fingerprint"):
             raise SessionError(
-                f"{Path(config.parcel_file).name} does not match the parcels this session was built from")
+                f"{Path(dataset.config.parcel_file).name} does not match the parcels this session was built from")
         stored = journal.get("sales_fingerprint")
-        if stored is None:  # sessions saved before sale flags existed
-            journal.set("sales_fingerprint", sales_fingerprint(dataset.sales))
-        elif sales_fingerprint(dataset.sales) != stored:
+        if stored is not None and sales_fingerprint(dataset.sales) != stored:
             raise SessionError("The sales data does not match the sales this session was built from, "
                                "so sale flags cannot be restored.")
-        journal.set("import_config", config.to_json())
-
         session = cls(dataset, journal)
         for seq in range(1, journal.cursor + 1):
             journal.action(seq).apply(session)
         session.recompute_values()
+        if stored is None:  # sessions saved before sale flags existed
+            journal.set("sales_fingerprint", sales_fingerprint(dataset.sales))
         return session
+
+    def referenced_fields(self) -> set[str]:
+        """Characteristic keys ("path::column", resolved for moved files) that any journaled
+        action names — land table filters and per-unit fields, including undone actions that
+        could be redone. These columns must stay readable for the journal to replay."""
+        found: set[str] = set()
+
+        def walk(value) -> None:
+            if isinstance(value, dict):
+                for v in value.values():
+                    walk(v)
+            elif isinstance(value, list):
+                for v in value:
+                    walk(v)
+            elif isinstance(value, str) and "::" in value:
+                found.add(self.dataset.config.resolve_field(value))
+
+        for (params,) in self.journal.conn.execute("SELECT params FROM actions"):
+            walk(json.loads(params))
+        return found
 
     @property
     def path(self) -> Path | None:
@@ -282,7 +318,8 @@ class Session:
 
     def describe_condition(self, condition: Condition | Filter) -> str:
         labels = {key: label for key, label, _ in self.dataset.filter_fields()}
-        return Filter.of(condition).describe(lambda key: labels.get(key, key.split("::", 1)[-1]))
+        resolve = self.dataset.config.resolve_field
+        return Filter.of(condition).describe(lambda key: labels.get(resolve(key), key.split("::", 1)[-1]))
 
     def matching_parcels(self, neighborhood: int, condition: Condition | Filter) -> np.ndarray:
         """Parcels directly in ``neighborhood`` (not in its children) that match ``condition``."""

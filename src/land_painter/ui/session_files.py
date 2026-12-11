@@ -57,6 +57,9 @@ class SessionFilesMixin:
         show_window(session)
         self._discard_on_close = True
         self.close()
+        # close() only hides a main window. Delete it too, so the old session's data and
+        # map page are freed rather than living on in the background.
+        self.deleteLater()
 
     def _save(self) -> None:
         if self.session.path is None:
@@ -74,6 +77,36 @@ class SessionFilesMixin:
         self._refresh_chrome()
         self.statusBar().showMessage(f"Saved to {path}", 5000)
         return True
+
+    def _data_sources(self) -> None:
+        """Add or replace input files, then rebuild the session with the journal replayed on top."""
+        from ..data.review import DataError
+        from ..session import SessionError
+        from .data_sources import DataSourcesDialog
+
+        if self.land_panel.dirty:
+            answer = QMessageBox.question(
+                self, "Unapplied land table changes",
+                "The open land table has changes that have not been applied. Changing data sources reloads the "
+                "session, which discards them. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        dialog = DataSourcesDialog(self.session, self)
+        if not dialog.exec() or dialog.config is None:
+            return
+        config = dialog.config
+        try:
+            session = run_with_progress(self, "Rebuilding the session with the new data…",
+                                        lambda: self.session.rebuild(config))
+        except (SessionError, DataError, ValueError, KeyError, OSError) as exc:
+            QMessageBox.critical(self, "Could not apply data sources",
+                                 f"{exc}\n\nNothing was changed; the session is as it was.")
+            return
+        saved = ("The change is saved in the session file." if session.path is not None
+                 else "Save the session to keep this change.")
+        self._replace_with(session)
+        QMessageBox.information(None, "Data sources updated", f"{dialog.summary}\n\n{saved}")
 
     def _export(self) -> None:
         from ..export import export, output_paths

@@ -74,6 +74,10 @@ class ImportConfig:
     neighborhood: ColumnRef | None = None
     cleaning: dict[str, Cleaning] = field(default_factory=dict)  # field id -> cleaning
     characteristic_kinds: dict[str, str] = field(default_factory=dict)  # "path::column" -> kind
+    # Files that have been moved or replaced: old path -> current path. Land tables in the
+    # session journal name characteristics by "path::column" as they were when the table was
+    # made, so those keys are resolved through this map rather than rewritten.
+    moved: dict[str, str] = field(default_factory=dict)
 
     # --- Files by role ------------------------------------------------------------
 
@@ -117,6 +121,38 @@ class ImportConfig:
             (f"{new}::{k.split('::', 1)[1]}" if k.split("::", 1)[0] == old else k): v
             for k, v in self.characteristic_kinds.items()
         }
+        if old != new:
+            self.moved = {k: (new if v == old else v) for k, v in self.moved.items()}
+            self.moved[old] = new
+            self.moved.pop(new, None)  # moved back to an earlier path
+
+    def mapped_columns(self, path: str) -> set[str]:
+        """Columns of ``path`` that mapped fields read (key, sales, costs, roll values, units,
+        neighborhood). A replacement for the file must still have every one."""
+        columns: set[str] = set()
+        if path in self.parcel_level_files():
+            columns.add(self.key_for(path))
+        if path == self.sales_file and self.sales:
+            columns |= {self.sales.key, self.sales.price, self.sales.date, self.sales.vacant}
+        refs = [*self.replacement_cost, *self.depreciated_cost, *self.roll_building_value,
+                *self.roll_land_value, *self.units.values(), self.neighborhood]
+        return columns | {r.column for r in refs if r is not None and r.file == path}
+
+    def resolve_field(self, key: str) -> str:
+        """A characteristic key ("path::column") with its path updated for any moved file."""
+        if "::" not in key:
+            return key
+        path, column = key.split("::", 1)
+        return f"{self.moved[path]}::{column}" if path in self.moved else key
+
+    def add_attribute_file(self, path: str, key_column: str, kinds: dict[str, str]) -> None:
+        """Add a parcel attribute file joined on ``key_column``; ``kinds`` maps its columns to
+        characteristic kinds."""
+        if any(f.path == path for f in self.files):
+            raise ValueError(f"{path} is already part of this session")
+        self.files.append(FileSpec(path, [ROLE_ATTRIBUTES]))
+        self.attribute_keys[path] = key_column
+        self.characteristic_kinds.update({f"{path}::{c}": kind for c, kind in kinds.items()})
 
     # --- Serialization ----------------------------------------------------------------
 
@@ -141,6 +177,7 @@ class ImportConfig:
             neighborhood=ref(d["neighborhood"]),
             cleaning={k: Cleaning(**c) for k, c in d["cleaning"].items()},
             characteristic_kinds=d["characteristic_kinds"],
+            moved=d.get("moved", {}),  # added later
         )
 
 
@@ -177,8 +214,8 @@ _PATTERNS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
                  r"(lnd|land)_?(val|value|assessed|just|mkt|market)"), NUMERIC),
     unit_field("Area"): ((r"^land_?area_?sq_?ft$", r"land_?area", r"acre", r"area"), NUMERIC),
     unit_field("Road frontage"): ((r"total_?frontage", r"road_?frontage", r"^frontage"), NUMERIC),
-    unit_field("Lake frontage"): ((r"lake\w*frontage|frontage\w*lake",), NUMERIC),
-    unit_field("River frontage"): ((r"river\w*frontage|frontage\w*river",), NUMERIC),
+    unit_field("Lake frontage"): ((r"lake\w*frontage|frontage\w*lake", r"lake\w*_(ft|feet)$"), NUMERIC),
+    unit_field("River frontage"): ((r"river\w*frontage|frontage\w*river", r"river\w*_(ft|feet)$"), NUMERIC),
 }
 
 

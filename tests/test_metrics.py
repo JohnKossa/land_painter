@@ -268,3 +268,69 @@ def test_residual_signal_needs_a_table_and_sales(session):
     from land_painter.metrics import residual_signal
     # No land table set on this session yet -> nothing to measure residuals against.
     assert residual_signal(session, np.arange(6), None) == []
+
+
+# --- Per-unit addition fit -----------------------------------------------------------------
+
+def test_weighted_line_recovers_slope_and_respects_weights():
+    from land_painter.metrics import weighted_line
+
+    x = np.array([0.0, 1.0, 2.0, 3.0])
+    slope, intercept, r2 = weighted_line(x, 7.0 + 2.0 * x, np.ones(4))
+    assert (slope, intercept, r2) == pytest.approx((2.0, 7.0, 1.0))
+    # An off-line point pulls the fit harder when it carries more weight.
+    y = np.array([0.0, 1.0, 2.0, 6.0])
+    light = weighted_line(x, y, np.array([1.0, 1.0, 1.0, 1.0]))[0]
+    heavy = weighted_line(x, y, np.array([1.0, 1.0, 1.0, 3.0]))[0]
+    assert heavy > light
+    assert weighted_line(np.ones(3), np.arange(3.0), np.ones(3)) is None  # constant x: no slope
+
+
+def _frontage_session(tmp_path, frontage, prices):
+    from land_painter.data.config import CONTINUOUS
+
+    n = len(frontage)
+    gdf = synthetic.make_parcels(n)
+    gdf["frontage"] = frontage
+    parcels = tmp_path / "parcels.parquet"
+    gdf.to_parquet(parcels)
+    rows = ["key,price,date,vacant"] + [f"P{i},{price:.0f},2024-01-01,Y" for i, price in enumerate(prices)]
+    sales = tmp_path / "sales.csv"
+    sales.write_text("\n".join(rows) + "\n")
+    config = parcel_only_config(inspect(parcels))
+    p = config.parcel_file
+    config.files.append(FileSpec(str(sales), [ROLE_SALES]))
+    config.sales = SalesMapping("key", "price", "date", "vacant", ["Y"])
+    config.characteristic_kinds = {f"{p}::frontage": CONTINUOUS}
+    return Session.new(build_dataset(config)), f"{p}::frontage"
+
+
+def test_per_unit_fit_finds_the_excess_slope(tmp_path):
+    from land_painter.metrics import PerUnitFit, per_unit_fit
+
+    frontage = [40.0, 50.0, 60.0, 80.0, 100.0, 120.0]
+    # Market: a $5,000 lot plus $10 per front foot over 50, and the whole group runs $2,000 high.
+    prices = [7000 + 10 * max(f - 50, 0) for f in frontage]
+    s, key = _frontage_session(tmp_path, frontage, prices)
+    table = LandTable(LOT, FlatRate(5000.0))
+    fit = per_unit_fit(s, np.arange(6), table, key, 50.0)
+    assert isinstance(fit, PerUnitFit)
+    assert fit.slope == pytest.approx(10.0)       # the slope is harvested...
+    assert fit.intercept == pytest.approx(2000.0)  # ...the level gap is reported, not folded in
+    assert fit.large_intercept and fit.n == 6 and fit.r2 == pytest.approx(1.0)
+    # Too few sales on the matched parcels: a message instead of a fit.
+    assert isinstance(per_unit_fit(s, np.arange(2), table, key, 50.0), str)
+
+
+def test_per_unit_fit_weights_known_good_sales(tmp_path):
+    from land_painter.metrics import per_unit_fit
+    from land_painter.sales import KNOWN_GOOD
+
+    frontage = [0.0, 10.0, 20.0, 30.0, 40.0]
+    prices = [1000, 1100, 1200, 1300, 2000]  # $10/ft except the last sale
+    s, key = _frontage_session(tmp_path, frontage, prices)
+    table = LandTable(LOT, FlatRate(1000.0))
+    plain = per_unit_fit(s, np.arange(5), table, key, 0.0).slope
+    s.set_sale_flags(np.array([4]), KNOWN_GOOD)
+    weighted = per_unit_fit(s, np.arange(5), table, key, 0.0)
+    assert weighted.slope > plain and weighted.n_known_good == 1

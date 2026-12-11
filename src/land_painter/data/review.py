@@ -284,6 +284,32 @@ def _reconcile_secondary(frame: pl.DataFrame, path: str, keys: pl.Series, key_se
     return frame
 
 
+@dataclass
+class KeyMatch:
+    """How a candidate attribute file's key column lines up with the session's parcels."""
+    matched: int  # parcels that have a row in the file
+    parcels: int  # parcels in the parcel file
+    issues: list[Issue]
+
+
+def match_attribute_keys(config: ImportConfig, path: str, key_column: str,
+                         parcel_keys: pl.Series | None = None) -> KeyMatch:
+    """Check joining ``path`` on ``key_column`` before it is added to a session.
+
+    ``parcel_keys`` (text, as a built dataset holds them) saves re-reading the parcel file.
+    Keys are compared as text, so an integer key column matches a text parcel key.
+    """
+    issues: list[Issue] = []
+    keys = parcel_keys if parcel_keys is not None else _prepare_keys(config, issues)[0]
+    frame = pl.DataFrame({"key": as_text(read_columns(path, [key_column]).to_series())})
+    frame = _reconcile_secondary(frame, path, keys, keys.implode(), issues)
+    matched = int(keys.is_in(frame["key"].implode()).sum())
+    if matched == 0:
+        issues.insert(0, Issue(ERROR, f"No parcels match on {key_column}. Choose the column that holds "
+                                      "the same parcel IDs as the parcel file."))
+    return KeyMatch(matched, len(keys), issues)
+
+
 def _join_parcel_files(config: ImportConfig, keys: pl.Series, key_set: pl.Series,
                        issues: list[Issue]) -> pl.DataFrame:
     """Join every mapped parcel-level column (plus the neighborhood column) onto the parcel keys.
@@ -418,11 +444,15 @@ def _suggest_kind(storage: str, distinct: int, missing: int, rows: int, numeric_
 def profile_characteristics(config: ImportConfig, infos: dict[str, SourceInfo]) -> list[ColumnProfile]:
     profiles: list[ColumnProfile] = []
     for path in config.parcel_level_files():
-        info = infos[path]
-        key = config.key_for(path)
-        columns = [c for c, kind in info.columns.items() if c != key and kind in (*NUMERIC, TEXT, BOOLEAN, DATE)]
-        if not columns:
-            continue
+        profiles += profile_file(path, infos[path], config.key_for(path))
+    return profiles
+
+
+def profile_file(path: str, info: SourceInfo, key: str) -> list[ColumnProfile]:
+    """Profile every usable column of one parcel-level file (other than its key column)."""
+    profiles: list[ColumnProfile] = []
+    columns = [c for c, kind in info.columns.items() if c != key and kind in (*NUMERIC, TEXT, BOOLEAN, DATE)]
+    if columns:
         lazy = scan(path).select(columns)
         stats = lazy.select(
             [pl.col(c).n_unique().alias(f"u::{c}") for c in columns]

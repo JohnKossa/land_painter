@@ -176,3 +176,48 @@ def test_draft_preview_does_not_change_session(session):
     assert len(parcels) == 10 and preview.tolist() == [1.0] * 10
     assert values(session) == [100.0] * 10
     assert not session.set_land_table(ROOT, LandTable(LOT, FlatRate(100.0)))  # unchanged: nothing journaled
+
+
+# --- Per-unit additions ------------------------------------------------------------------------
+
+def test_per_unit_addition_counts_excess_and_treats_missing_as_zero():
+    fields = {"zone": np.array(["A", "A", "A", "B"], dtype=object),
+              "front": np.array([80.0, 30.0, np.nan, 100.0])}
+    table = LandTable(LOT, FlatRate(1000.0), (
+        Adjustment(Condition("zone", IN, values=("A",)), MULTIPLY, 2.0),
+        Adjustment(Condition("zone", IN, values=("A",)), ADD, 10.0, per="front", above=50.0),
+    ))
+    values = evaluate(table, np.ones(4), fields.__getitem__, np.arange(4))
+    # 2000 + 10 × (80 − 50) ; below the threshold adds 0 ; missing adds 0 ; zone B not matched
+    assert values.tolist() == [2300.0, 2000.0, 2000.0, 1000.0]
+    # No threshold: every unit counts. Additions apply after the multiplier.
+    flat_per = LandTable(LOT, FlatRate(1000.0), (Adjustment(Condition("zone", IN, values=("B",)), ADD, 10.0,
+                                                            per="front"),))
+    assert evaluate(flat_per, np.ones(4), fields.__getitem__, np.arange(4))[3] == 2000.0
+
+
+def test_per_unit_adjustment_describe_round_trip_and_validation():
+    per = Adjustment(Condition("p::zone", IN, values=("A",)), ADD, 5000.0, "excess", "p::acres", 1.0)
+    assert per.describe() == "+ $5,000.00/acres over 1"
+    assert per.describe(lambda key: "Acre") == "+ $5,000.00/Acre over 1"
+    assert Adjustment(Condition("f", ">", 1), ADD, 10.0, per="unit:Frontage").describe() == "+ $10.00/Frontage"
+    assert Adjustment.from_dict(per.to_dict()) == per
+    flat = Adjustment(Condition("f", ">", 1), ADD, 50.0)
+    assert "per" not in flat.to_dict()  # flat additions save exactly as before
+    with pytest.raises(ValueError):
+        Adjustment(Condition("f", ">", 1), MULTIPLY, 1.1, per="f")
+    with pytest.raises(ValueError):
+        Adjustment(Condition("f", ">", 1), ADD, 10.0, above=5.0)
+
+
+def test_per_unit_of_a_mapped_unit(session):
+    d = session.dataset
+    p = d.config.parcel_file
+    assert d.numeric_fields() == [("unit:Area", "Area"), (f"{p}::acres", "acres")]
+    assert np.isnan(d.characteristic("unit:Area")[9]) and d.characteristic("unit:Area")[0] == 100.0
+    assert d.field_label("unit:Area") == "Area" and d.field_label(f"{p}::acres") == "acres"
+    table = LandTable(LOT, FlatRate(1000.0), (
+        Adjustment(Condition(f"{p}::acres", ">=", 0), ADD, 2.0, per="unit:Area", above=40.0),))
+    session.set_land_table(ROOT, table)
+    # Area is 100 (→ +120) except parcel 9, whose missing area adds nothing.
+    assert values(session) == [1120.0] * 9 + [1000.0]

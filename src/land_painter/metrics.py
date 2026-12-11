@@ -14,8 +14,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .data.config import CONTINUOUS, DEPRECIATED_COST, ROLL_LAND
-from .land_table import LOT, LandTable, evaluate
-from .sales import sales_in_scope
+from .land_table import LOT, LandTable, evaluate, excess_quantity
+from .sales import KNOWN_GOOD, sales_in_scope
 
 # --- Statistics -----------------------------------------------------------------------
 
@@ -437,6 +437,88 @@ def over_price_sales(session, parcel_mask: np.ndarray) -> np.ndarray:
     with np.errstate(invalid="ignore"):
         hit = scope.ok & (land > scope.price)
     return np.flatnonzero(hit)
+
+
+# --- Per-unit addition fit ---------------------------------------------------------------
+# Guess for a per-unit addition: on the sales of the parcels the adjustment matches, fit the
+# table's dollar residual (market land − table land, the table *without* this adjustment)
+# against the quantity the adjustment counts (excess over its threshold). Weighted least
+# squares with an intercept; only the slope becomes the amount. The intercept soaks up any
+# overall level error of the matched group so it doesn't leak into the slope, and is
+# reported back as a hint. Known-good sales count extra; disqualified ones are already out.
+
+KNOWN_GOOD_WEIGHT = 3.0
+LARGE_INTERCEPT_SHARE = 0.10  # intercept beyond this share of median market land is worth a hint
+
+
+@dataclass
+class PerUnitFit:
+    slope: float         # suggested amount per unit
+    intercept: float     # leftover flat offset of the matched group (not applied)
+    r2: float            # weighted R²
+    n: int               # sales used
+    n_known_good: int    # of which known good
+    typical_land: float  # median market land of those sales, for judging the intercept
+
+    @property
+    def large_intercept(self) -> bool:
+        return abs(self.intercept) > LARGE_INTERCEPT_SHARE * abs(self.typical_land)
+
+
+def weighted_line(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[float, float, float] | None:
+    """(slope, intercept, R²) of the weighted least-squares line y ≈ a + b·x; None when x is constant."""
+    sw = float(w.sum())
+    xm, ym = float((w * x).sum()) / sw, float((w * y).sum()) / sw
+    dx, dy = x - xm, y - ym
+    sxx = float((w * dx * dx).sum())
+    if sxx <= 1e-12 * max(1.0, sw * xm * xm):
+        return None
+    slope = float((w * dx * dy).sum()) / sxx
+    intercept = ym - slope * xm
+    syy = float((w * dy * dy).sum())
+    resid = dy - slope * dx
+    r2 = 1.0 - float((w * resid * resid).sum()) / syy if syy > 0 else 1.0
+    return slope, intercept, r2
+
+
+def per_unit_fit(session, parcels: np.ndarray, base_table: LandTable, per: str,
+                 above: float) -> PerUnitFit | str:
+    """Fit a per-unit addition for ``parcels`` (the ones the adjustment matches), or a
+    message explaining why it can't be fitted."""
+    dataset = session.dataset
+    sales = dataset.sales
+    if sales is None:
+        return "There are no sales to fit against."
+    mask = np.zeros(session.layer.n_parcels, dtype=bool)
+    mask[parcels] = True
+    scope = sales_in_scope(session.sale_flags, sales, mask)
+
+    market = np.full(sales.height, np.nan)
+    market[scope.vacant_sales] = scope.price[scope.vacant_sales]
+    if DEPRECIATED_COST in dataset.parcels.columns:
+        cost = dataset.float_column(DEPRECIATED_COST)
+        improved = scope.improved_sales
+        market[improved] = scope.price[improved] - cost[scope.parcel[improved]]
+
+    table_land = np.full(session.layer.n_parcels, np.nan)
+    units = dataset.unit_values(base_table.unit)[parcels]
+    table_land[parcels] = evaluate(base_table, units, dataset.characteristic, parcels)
+    tland = table_land[scope.parcel]
+
+    use = np.flatnonzero(np.isfinite(market) & np.isfinite(tland))
+    if len(use) < SIGNAL_MIN_SALES:
+        return (f"Need at least {SIGNAL_MIN_SALES} usable sales on the matched parcels "
+                f"(found {len(use)}).")
+    sold = scope.parcel[use]
+    x = excess_quantity(dataset.characteristic(per)[sold], above)
+    y = market[use] - tland[use]
+    known_good = session.sale_flags[use] == KNOWN_GOOD
+    w = np.where(known_good, KNOWN_GOOD_WEIGHT, 1.0)
+    line = weighted_line(x, y, w)
+    if line is None:
+        return "The matched sales all count the same quantity, so there's no slope to fit."
+    slope, intercept, r2 = line
+    return PerUnitFit(slope, intercept, r2, len(use), int(known_good.sum()), float(np.median(market[use])))
 
 
 # --- Ranking candidate adjustment fields -----------------------------------------------

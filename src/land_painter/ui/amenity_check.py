@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QGroupBox,
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
 from ..allocation import AmenityCheck, Premium, amenity_allocation
 from ..data.config import CONTINUOUS
 from ..format import money, percent, span
-from ..land_table import LOT, Adjustment, LandTable
+from ..land_table import LOT, Adjustment, LandTable, excess_quantity
 from ..session import Session
 from .colors import BAD, GOOD, MUTED
 
@@ -41,6 +42,9 @@ EXPLAIN = (
     "  • Land + building vs market: whether the assessed premium matches what buyers pay. A sign that differs "
     "from the market (e.g. a premium where buyers pay a discount) points to a wrong adjustment.\n"
     "  • A wide market range that spans 0 means the sales can't pin down the premium; don't tune to it.\n\n"
+    "Per unit: each dollar premium divided by the mean counted quantity on the sales with the amenity "
+    "(for a per-unit adjustment, the units above its threshold). Compare the land row with the adjustment's "
+    "amount; the market row is what buyers imply.\n\n"
     "Land values include this neighborhood's draft land table. Controls enter as ln(x) when every value is "
     "positive, otherwise linearly.")
 
@@ -100,6 +104,21 @@ class AmenityCheckDialog(QDialog):
         if not options:
             c_layout.addWidget(QLabel("No units or continuous characteristics are available as controls."))
 
+        # Per-unit view: defaults to what a per-unit adjustment counts, else the table's unit.
+        self.per = QComboBox()
+        self.per.addItem("(none)", None)
+        for key, text in dataset.numeric_fields():
+            self.per.addItem(text, key)
+        default_per = adjustment.per or (f"unit:{draft.unit}" if draft.unit != LOT else None)
+        index = self.per.findData(default_per)
+        self.per.setCurrentIndex(index if index >= 0 else 0)
+        self.per.setToolTip("Also show each premium per unit of this field, to compare with a\n"
+                            "per-unit adjustment's amount.")
+        per_row = QHBoxLayout()
+        per_row.addWidget(QLabel("Show premiums per unit of:"))
+        per_row.addWidget(self.per)
+        per_row.addStretch()
+
         run = QPushButton("Run")
         run.setDefault(True)
         run.clicked.connect(self._run)
@@ -107,8 +126,9 @@ class AmenityCheckDialog(QDialog):
         top.addWidget(scope_box, 1)
         top.addWidget(controls_box, 1)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["", "Premium", "95% range", "≈ $ at median", "Median value"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["", "Premium", "95% range", "≈ $ at median", "≈ $ per unit",
+                                              "Median value"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -127,6 +147,7 @@ class AmenityCheckDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(heading)
         layout.addLayout(top)
+        layout.addLayout(per_row)
         layout.addWidget(run, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.table, 1)
         layout.addWidget(self.summary)
@@ -157,23 +178,36 @@ class AmenityCheckDialog(QDialog):
             mask = np.ones(len(land), dtype=bool)
         else:
             mask = session.neighborhoods.assignment == self._neighborhood
-        self._show(amenity_allocation(session, self._adjustment.condition, mask, controls, land))
+        self._per_key = self.per.currentData()
+        quantity = None
+        if self._per_key is not None:
+            # The adjustment's own threshold applies when viewing the field it counts.
+            above = self._adjustment.above if self._per_key == self._adjustment.per else 0.0
+            quantity = excess_quantity(dataset.characteristic(self._per_key), above)
+        self._show(amenity_allocation(session, self._adjustment.condition, mask, controls, land, quantity))
 
     def _show(self, r: AmenityCheck) -> None:
         rows: list[tuple[str, Premium | None]] = [("Market (sale price)", r.market), ("Land (land tables)", r.land),
                                                    ("Building (depreciated cost)", r.building)]
+        unit_name = self._per_label()
+        self.table.horizontalHeaderItem(4).setText(f"≈ $ per {unit_name}" if unit_name else "≈ $ per unit")
+
+        def per_unit(dollars: float | None) -> str:
+            value = r.per_unit(dollars)
+            return "—" if value is None else money(value)
+
         self.table.setRowCount(len(rows) + 1)
         for i, (name, prem) in enumerate(rows):
             if prem is None:
-                cells = [name, "—", "—", "—", "—"]
+                cells = [name, "—", "—", "—", "—", "—"]
             else:
                 low, high = np.expm1(prem.beta - Z95 * prem.se), np.expm1(prem.beta + Z95 * prem.se)
                 cells = [name, _pct(prem.percent), f"{_pct(low)} to {_pct(high)}", money(prem.dollars),
-                         money(prem.median)]
+                         per_unit(prem.dollars), money(prem.median)]
             for c, text in enumerate(cells):
                 self.table.setItem(i, c, QTableWidgetItem(text))
         assessed = r.assessed_dollars
-        last = ["Land + building (assessed)", "", "", money(assessed), ""]
+        last = ["Land + building (assessed)", "", "", money(assessed), per_unit(assessed), ""]
         for c, text in enumerate(last):
             self.table.setItem(len(rows), c, QTableWidgetItem(text))
 
@@ -185,7 +219,36 @@ class AmenityCheckDialog(QDialog):
             lines.append(span(r.problem, BAD))
         else:
             lines += self._reading(r)
+            lines += self._per_unit_reading(r)
         self.summary.setText("<br>".join(lines))
+
+    def _per_label(self) -> str | None:
+        key = getattr(self, "_per_key", None)
+        if key is None:
+            return None
+        label = self._session.dataset.field_label(key).lower()
+        above = self._adjustment.above if key == self._adjustment.per else 0.0
+        return f"{label} over {above:g}" if above else label
+
+    def _per_unit_reading(self, r: AmenityCheck) -> list[str]:
+        """Per-unit comparison; for a per-unit adjustment counting this field, the change that
+        would bring the assessed premium in line with the market."""
+        name = self._per_label()
+        if name is None or r.market is None:
+            return []
+        if not r.mean_quantity:
+            return [span(f"The sales with the amenity have no {name}, so there's no per-unit view.", BAD)]
+        market, assessed = r.per_unit(r.market.dollars), r.per_unit(r.assessed_dollars)
+        text = (f"Per {name} (mean {r.mean_quantity:,.4g} on the amenity sales): market ≈ {money(market)}"
+                + (f", assessed ≈ {money(assessed)}" if assessed is not None else "") + ".")
+        out = [text]
+        adj = self._adjustment
+        if adj.per is not None and adj.per == self._per_key and assessed is not None:
+            target = adj.amount + (market - assessed)
+            out.append(f"To match the market, this adjustment's {money(adj.amount)} per {name} would be about "
+                       f"{span(money(target), GOOD)} (a rough guide: the premiums are log-model estimates at "
+                       "the median sale).")
+        return out
 
     @staticmethod
     def _reading(r: AmenityCheck) -> list[str]:

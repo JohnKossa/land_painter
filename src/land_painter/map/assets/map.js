@@ -47,8 +47,11 @@ const state = {
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
 
+// Data URLs are per map view (several windows can be open at once); see map/scheme.py.
+const DATA_URL = `app://data/${new URLSearchParams(location.search).get('view')}/`;
+
 async function fetchArray(name, Type) {
-  const response = await fetch(`app://data/${name}`);
+  const response = await fetch(DATA_URL + name);
   if (!response.ok) throw new Error(`fetch ${name}: ${response.status}`);
   return new Type(await response.arrayBuffer());
 }
@@ -317,7 +320,7 @@ function setupLasso(container) {
 
 async function loadData() {
   const t0 = performance.now();
-  const meta = await (await fetch('app://data/meta')).json();
+  const meta = await (await fetch(DATA_URL + 'meta')).json();
   state.basemap = meta.basemap || [];
   const [positions, starts, ringStarts, indices, partNbhd] = await Promise.all([
     fetchArray('positions', Float64Array),

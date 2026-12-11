@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import polars as pl
 
-from ..land_table import LOT
+from ..land_table import LOT, UNIT_PREFIX, default_field_label
 from ..parcels import ParcelLayer, load_parcels
 from .config import CATEGORICAL, CONTINUOUS, FLAG, SALE_PRICE, WHEN, Cleaning, ImportConfig, unit_field
 from .review import (
@@ -104,6 +104,9 @@ class Dataset:
         others are object arrays of text (None where missing), matching what
         ``distinct_values`` offers and what ``Condition.mask`` compares against.
         """
+        if key.startswith(UNIT_PREFIX):  # a mapped unit of measure, e.g. for a per-unit addition
+            return self.unit_values(key[len(UNIT_PREFIX):])
+        key = self.config.resolve_field(key)  # land tables keep the path a file had when they were made
         if key not in self._characteristics:
             values = self._column(key)
             if self.config.characteristic_kinds.get(key) == CONTINUOUS:
@@ -133,6 +136,19 @@ class Dataset:
     def filter_fields(self) -> list[tuple[str, str, str]]:
         """(key, label, kind) for each characteristic an adjustment can filter on, sorted by label."""
         return self._labeled_fields(FILTER_KINDS)
+
+    def numeric_fields(self) -> list[tuple[str, str]]:
+        """(key, label) for each numeric field a per-unit addition can count: the mapped
+        units of measure (as "unit:<name>" keys) first, then the continuous characteristics."""
+        units = [(unit_field(name), name) for name in self.unit_names() if name != LOT]
+        return units + [(key, label) for key, label, kind in self.filter_fields() if kind == CONTINUOUS]
+
+    def field_label(self, key: str) -> str:
+        """The display label for a characteristic or unit key."""
+        if key.startswith(UNIT_PREFIX):
+            return key[len(UNIT_PREFIX):]
+        labels = {k: label for k, label, _ in self._labeled_fields(DETAIL_KINDS)}
+        return labels.get(self.config.resolve_field(key), default_field_label(key))
 
     def detail_fields(self) -> list[tuple[str, str, str]]:
         """(key, label, kind) for each characteristic shown in the per-parcel detail view."""
