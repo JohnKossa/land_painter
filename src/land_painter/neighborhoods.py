@@ -82,6 +82,15 @@ class NeighborhoodModel:
             depth += 1
         return depth
 
+    def path(self, index: int) -> str:
+        """Names from the root down, e.g. "Everything / North / Lakefront"."""
+        names = []
+        current: int | None = index
+        while current is not None:
+            names.append(self.neighborhoods[current].name)
+            current = self.neighborhoods[current].parent
+        return " / ".join(reversed(names))
+
     def truncate(self, count: int) -> None:
         """Drop neighborhoods from index ``count`` on. Their parcels must already be reassigned."""
         del self.neighborhoods[count:]

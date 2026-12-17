@@ -35,6 +35,26 @@ MIN_GROUP = 5  # parcels per neighborhood to be included
 
 # Cohen's conventions for η²-type effect sizes, used for highlighting
 SMALL, MEDIUM, LARGE = 0.01, 0.06, 0.14
+LEAKAGE_FLAG = 0.75  # building ω² at least this share of land ω² is highlighted
+
+IMPORTED, APP = "imported", "app"  # what to group parcels by
+
+
+def effect_level(omega2: float) -> str:
+    return "large" if omega2 >= LARGE else "moderate" if omega2 >= MEDIUM else "small"
+
+
+def parcel_groups(session, group_by: str) -> tuple[np.ndarray, dict[int, str]]:
+    """(group id per parcel, group names) for the split check: the imported neighborhood codes
+    (IMPORTED, negative where a parcel has none) or the session's neighborhoods (APP)."""
+    if group_by == IMPORTED:
+        codes = session.dataset.neighborhood_codes()
+        names = codes.drop_nulls().unique().sort().to_list()
+        index = {name: i for i, name in enumerate(names)}
+        ids = np.array([index.get(c, -1) if c is not None else -1 for c in codes.to_list()])
+        return ids, dict(enumerate(names))
+    model = session.neighborhoods
+    return model.assignment.astype(np.int64), {i: n.name for i, n in enumerate(model.neighborhoods)}
 
 
 @dataclass

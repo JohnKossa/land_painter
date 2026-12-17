@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import time
@@ -180,6 +181,13 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
         tools_menu = self.menuBar().addMenu("&Tools")
         action(tools_menu, "&Land/Building Split Check (current roll)…", self._split_check)
+        action(tools_menu, "&Neighborhood Metrics…", self._neighborhood_metrics)
+        # The AI model connection (MCP) feature is a package a build can leave out. This is the
+        # one place the rest of the app touches it: when it is there, it adds its own submenu.
+        if importlib.util.find_spec("land_painter.mcp") is not None:
+            from .mcp.ui import install
+
+            install(self, tools_menu)
 
     def _split_check(self) -> None:
         from .ui.split_check import SplitCheckDialog
@@ -187,6 +195,22 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         if getattr(self, "session", None) is None:
             return
         SplitCheckDialog(self.session, self).exec()
+
+    def _neighborhood_metrics(self) -> None:
+        """Open the all-neighborhoods table (not modal, so a double-clicked row can be looked at on the map)."""
+        from .ui.neighborhood_metrics import NeighborhoodMetricsDialog
+
+        dialog = getattr(self, "_metrics_dialog", None)
+        if dialog is None:
+            dialog = self._metrics_dialog = NeighborhoodMetricsDialog(self.session, self)
+            dialog.neighborhoodChosen.connect(self.select_neighborhood)
+        dialog.show()
+        dialog.raise_()
+        dialog.refresh()
+
+    def select_neighborhood(self, neighborhood: int) -> None:
+        """Select a neighborhood on the map and in the panels, as a click on one of its parcels does."""
+        self._select(neighborhood)
 
     def _build_sales_pane(self) -> None:
         from .ui.sales_pane import SalesPane, SalesTableModel

@@ -180,6 +180,7 @@ class Session:
         n_sales = dataset.sales.height if dataset.sales is not None else 0
         self.sale_flags = np.zeros(n_sales, dtype=np.uint8)
         self.land_values = np.full(self.layer.n_parcels, np.nan)  # updated in place
+        self.revision = 0  # goes up on every change, undo and redo (not persisted)
 
     @classmethod
     def new(cls, dataset: Dataset) -> Session:
@@ -268,6 +269,7 @@ class Session:
     def do(self, action: Action) -> None:
         action.apply(self)  # apply first: a failed action is never journaled
         self.journal.append(action)
+        self.revision += 1
         if action.changes_values:
             self.recompute_values()
 
@@ -278,6 +280,7 @@ class Session:
         action = self.journal.action(cursor)
         action.revert(self)
         self.journal.cursor = cursor - 1
+        self.revision += 1
         if action.changes_values:
             self.recompute_values()
         return action
@@ -289,6 +292,7 @@ class Session:
         action = self.journal.action(cursor + 1)
         action.apply(self)
         self.journal.cursor = cursor + 1
+        self.revision += 1
         if action.changes_values:
             self.recompute_values()
         return action

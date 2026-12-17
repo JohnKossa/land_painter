@@ -18,22 +18,21 @@ from PySide6.QtWidgets import (
 )
 
 from ..format import money, percent, span
-from ..metrics import CHD_MIN_PARCELS, CHD_TARGET, MIN_SALES, Metrics, Range, RatioStudy, RollComparison
-from ..spatial import PERMUTATIONS, WINDOW_DAYS, Autocorrelation, K, SpatialTest
+from ..metrics import (
+    CHD_MIN_PARCELS,
+    CHD_TARGET,
+    MIN_SALES,
+    Metrics,
+    Range,
+    RatioStudy,
+    RollComparison,
+    in_target,
+)
+from ..spatial import PERMUTATIONS, SIGNIFICANCE, WINDOW_DAYS, Autocorrelation, K, SpatialTest
 from .colors import BAD, GOOD, MUTED
 
 UNDEFINED = "Undefined"
 ROLL_COLUMN = 3  # evidence table column for the previous roll's land per unit
-
-# Acceptable ranges, from the IAAO Standard on Ratio Studies (vacant land COD
-# upper bound; PRD and PRB general guidance). Values outside are highlighted.
-TARGETS = {
-    "median": (0.90, 1.10),
-    "cod": (0.0, 25.0),
-    "prd": (0.98, 1.03),
-    "prb": (-0.05, 0.05),
-    "chd": (0.0, CHD_TARGET),  # rule of thumb, not an IAAO standard
-}
 
 
 def fmt(value: float | None, digits: int = 2, percent: bool = False) -> str:
@@ -51,22 +50,17 @@ def range_text(r: Range | None) -> str:
 
 def stat_color(name: str, value: float | None) -> str:
     """GOOD inside the target range for ``name``, BAD outside, MUTED when undefined."""
-    if value is None:
-        return MUTED
-    low, high = TARGETS[name]
-    return GOOD if low <= value <= high else BAD
+    inside = in_target(name, value)
+    return MUTED if inside is None else GOOD if inside else BAD
 
 
 def colored(name: str, value: float | None, digits: int) -> str:
     return span(fmt(value, digits), stat_color(name, value))
 
 
-# Ratio study table: (RatioStudy attribute, decimals); the attribute is also the TARGETS key
+# Ratio study table: (RatioStudy attribute, decimals); the attribute is also the metrics.TARGETS key
 RATIO_STATS = [("median", 3), ("cod", 1), ("prd", 3), ("prb", 3)]
 RATIO_COLUMNS = ["Land values", "Sales", "Median", "COD", "PRD", "PRB"]
-
-
-SIGNIFICANCE = 0.05  # p-value below which spatial clustering is highlighted
 
 
 def autocorrelation_html(a: Autocorrelation) -> str:

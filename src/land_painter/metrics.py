@@ -26,6 +26,26 @@ CHD_TARGET = 15.0  # median CHD at or below this is good
 CHD_MIN_PARCELS = 15  # fewer parcels make a CHD unreliable
 
 
+# Acceptable ranges, from the IAAO Standard on Ratio Studies (vacant land COD upper bound;
+# PRD and PRB general guidance). Values outside are highlighted wherever they are shown.
+TARGETS = {
+    "median": (0.90, 1.10),
+    "cod": (0.0, 25.0),
+    "prd": (0.98, 1.03),
+    "prb": (-0.05, 0.05),
+    "chd": (0.0, CHD_TARGET),  # rule of thumb, not an IAAO standard
+}
+RATIO_STATS = ("median", "cod", "prd", "prb")
+
+
+def in_target(name: str, value: float | None) -> bool | None:
+    """Whether ``value`` is inside the target range for ``name``; None when it is undefined."""
+    if value is None:
+        return None
+    low, high = TARGETS[name]
+    return low <= value <= high
+
+
 @dataclass
 class RatioStudy:
     n: int
@@ -33,6 +53,10 @@ class RatioStudy:
     cod: float | None
     prd: float | None
     prb: float | None
+
+    def outside_targets(self) -> list[str]:
+        """The statistics that are defined and outside their target range (the highlighted ones)."""
+        return [name for name in RATIO_STATS if in_target(name, getattr(self, name)) is False]
 
 
 def cod(values: np.ndarray) -> float | None:
@@ -263,14 +287,23 @@ def roll_land_values(dataset) -> np.ndarray | None:
     return dataset.float_column(ROLL_LAND)
 
 
+def roll_change(roll: np.ndarray, land: np.ndarray, parcels: np.ndarray) -> np.ndarray:
+    """new ÷ roll − 1 for those of ``parcels`` with a positive roll value and a new land value
+    (a new value of 0 is a real −100% move)."""
+    old, new = roll[parcels], land[parcels]
+    with np.errstate(invalid="ignore"):
+        both = (old > 0) & ~np.isnan(new)
+    return new[both] / old[both] - 1
+
+
 def roll_comparison(roll: np.ndarray, land: np.ndarray, parcels: np.ndarray, vacant_land_roll: np.ndarray,
                     vacant_price: np.ndarray, threshold: float = MOVE_THRESHOLD) -> RollComparison:
     """Compare new land values with the roll's on ``parcels``; the roll's ratio study on the given sales."""
     old, new = roll[parcels], land[parcels]
     with np.errstate(invalid="ignore"):
         has_old, has_new = old > 0, ~np.isnan(new)
-        both = has_old & has_new  # a new value of 0 is a real −100% move
-    change = new[both] / old[both] - 1
+        both = has_old & has_new
+    change = roll_change(roll, land, parcels)
     q25, median, q75 = (float(q) for q in np.percentile(change, [25, 50, 75])) if len(change) else (None,) * 3
     with np.errstate(invalid="ignore"):
         priced = vacant_land_roll > 0
@@ -393,6 +426,91 @@ def compute(session, parcel_mask: np.ndarray, unit: str | None = None, land: np.
     return Metrics(len(parcels), len(vacant_sales), len(improved_sales), ratio, unit, chd,
                    allocation_table, allocation_vacant, allocation_sales, over, checked, evidence, best_unit,
                    weights, chd_n, comparison)
+
+
+@dataclass
+class Preview:
+    """A neighborhood under a candidate land table (e.g. the panel's draft), nothing applied."""
+    parcels: np.ndarray  # the parcels directly in the neighborhood
+    values: np.ndarray  # their land values under the candidate
+    land: np.ndarray  # every parcel's land value, with the candidate's in place
+    metrics: Metrics  # the neighborhood's metrics under the candidate
+
+
+def preview(session, neighborhood: int, table: LandTable | None,
+            move_threshold: float = MOVE_THRESHOLD) -> Preview:
+    """What ``neighborhood`` would look like with ``table`` applied. Changes nothing."""
+    parcels, values = session.values_for(neighborhood, table)
+    land = session.land_values.copy()
+    land[parcels] = values
+    mask = np.zeros(len(land), dtype=bool)
+    mask[parcels] = True
+    return Preview(parcels, values, land,
+                   compute(session, mask, table.unit if table else None, land, move_threshold))
+
+
+# --- Every neighborhood at once -------------------------------------------------------------
+# One row of headline metrics per neighborhood, to find where to look. It computes only these
+# columns, grouping the sales once, instead of running ``compute`` (with its evidence for every
+# unit) per neighborhood. Each value equals what ``compute`` reports for that neighborhood.
+
+
+@dataclass
+class NeighborhoodRow:
+    index: int
+    name: str
+    path: str  # names from the root down, e.g. "Everything / North / Lakefront"
+    n_parcels: int  # directly in it
+    unit: str | None  # the land table's unit; None without a land table
+    rate: float | None  # the land table's flat rate
+    n_adjustments: int
+    n_vacant: int  # usable vacant sales
+    ratio: RatioStudy  # those with a land value
+    chd: float | None
+    chd_n: int
+    over_price: int  # usable sales whose land value exceeds the sale price
+    over_price_checked: int
+    roll_change: float | None  # median change from the previous roll; None when not mapped or not comparable
+
+
+def _group(indices: np.ndarray, keys: np.ndarray) -> dict[int, np.ndarray]:
+    """``indices`` split by their ``keys``."""
+    order = np.argsort(keys, kind="stable")
+    found, starts = np.unique(keys[order], return_index=True)
+    return {int(k): part for k, part in zip(found, np.split(indices[order], starts[1:]))}
+
+
+def neighborhood_table(session) -> list[NeighborhoodRow]:
+    """A row for every live neighborhood, covering the parcels directly in it."""
+    dataset, model, land = session.dataset, session.neighborhoods, session.land_values
+    roll = roll_land_values(dataset)
+    members = dict(session.parcel_groups())
+    none = np.zeros(0, dtype=np.int64)
+    sale_parcel = price = None
+    vacant: dict[int, np.ndarray] = {}
+    improved: dict[int, np.ndarray] = {}
+    if dataset.sales is not None:
+        scope = sales_in_scope(session.sale_flags, dataset.sales)
+        sale_parcel, price = scope.parcel, scope.price
+        of_sale = model.assignment[sale_parcel]
+        vacant = _group(scope.vacant_sales, of_sale[scope.vacant_sales])
+        improved = _group(scope.improved_sales, of_sale[scope.improved_sales])
+
+    rows = []
+    for index in model.live():
+        neighborhood = model.neighborhoods[index]
+        table = neighborhood.table
+        parcels = members.get(index, none)
+        v, i = vacant.get(index, none), improved.get(index, none)
+        chd, chd_n = _chd(dataset, table.unit if table else LOT, parcels, land)
+        over, checked = _over_price(land, sale_parcel, price, v, i)
+        change = roll_change(roll, land, parcels) if roll is not None else none
+        rows.append(NeighborhoodRow(
+            index, neighborhood.name, model.path(index), len(parcels), table.unit if table else None,
+            getattr(table.rate, "rate", None) if table else None, len(table.adjustments) if table else 0,
+            len(v), _vacant_ratio_study(land, sale_parcel, price, v), chd, chd_n, over, checked,
+            float(np.median(change)) if len(change) else None))
+    return rows
 
 
 def per_unit_land_evidence(session, parcel_mask: np.ndarray, unit: str) -> np.ndarray:
@@ -519,6 +637,66 @@ def per_unit_fit(session, parcels: np.ndarray, base_table: LandTable, per: str,
         return "The matched sales all count the same quantity, so there's no slope to fit."
     slope, intercept, r2 = line
     return PerUnitFit(slope, intercept, r2, len(use), int(known_good.sum()), float(np.median(market[use])))
+
+
+# --- Flat addition and multiplier guesses ---------------------------------------------------
+# The adjustment dialog's Guess for the other two kinds. ``parcels`` are the neighborhood's own
+# parcels, ``matched`` marks the ones the adjustment's filter matches, and ``base_table`` is the
+# land table without the adjustment. Each returns its guess, or a message saying why there is none.
+
+
+@dataclass
+class AdditionGuess:
+    """A flat shift that brings the matched parcels' median land value to the rest's."""
+    amount: float
+    matched_median: float
+    rest_median: float
+    n_matched: int  # valued parcels the filter matches
+    n_rest: int  # valued parcels it doesn't
+
+
+@dataclass
+class MultiplierGuess:
+    """The matched parcels' per-unit table value calibrated to their market per-unit value."""
+    amount: float
+    table_per_unit: float  # median, under the base table
+    market_per_unit: float  # median of vacant price per unit and improved land residuals per unit
+    n: int  # sale observations
+
+
+def guess_addition(session, parcels: np.ndarray, base_table: LandTable,
+                   matched: np.ndarray) -> AdditionGuess | str:
+    dataset = session.dataset
+    land = evaluate(base_table, dataset.unit_values(base_table.unit)[parcels], dataset.characteristic, parcels)
+    matched_lv = land[matched][~np.isnan(land[matched])]
+    rest_lv = land[~matched][~np.isnan(land[~matched])]
+    if not len(matched_lv) or not len(rest_lv):
+        return "Need parcels with a land value in both the matched group and the rest of the neighborhood."
+    m_med, r_med = float(np.median(matched_lv)), float(np.median(rest_lv))
+    return AdditionGuess(r_med - m_med, m_med, r_med, len(matched_lv), len(rest_lv))
+
+
+def guess_multiplier(session, parcels: np.ndarray, base_table: LandTable,
+                     matched: np.ndarray) -> MultiplierGuess | str:
+    dataset = session.dataset
+    units = dataset.unit_values(base_table.unit)[parcels]
+    land = evaluate(base_table, units, dataset.characteristic, parcels)
+    table_ok = matched & ~np.isnan(land) & (units > 0)
+    if not table_ok.any():
+        return "No matched parcels with a land value and positive units."
+    table_pu = float(np.median(land[table_ok] / units[table_ok]))
+    if table_pu == 0:
+        return "Matched parcels' per-unit table value is $0 — can't compute a multiplier."
+    mask = np.zeros(session.layer.n_parcels, dtype=bool)
+    mask[parcels[matched]] = True
+    market = per_unit_land_evidence(session, mask, base_table.unit)
+    market = market[np.isfinite(market)]
+    if not len(market):
+        return "No usable sales on the matched parcels to calibrate against."
+    market_pu = float(np.median(market))
+    if market_pu <= 0:
+        return "Market evidence gives a non-positive per-unit value — can't form a multiplier."
+    return MultiplierGuess(market_pu / table_pu, table_pu, market_pu, len(market))
 
 
 # --- Ranking candidate adjustment fields -----------------------------------------------

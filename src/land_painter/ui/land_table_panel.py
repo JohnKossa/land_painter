@@ -54,16 +54,16 @@ from ..land_table import (
     Filter,
     FlatRate,
     LandTable,
-    evaluate,
     excess_quantity,
 )
 from ..metrics import (
     KNOWN_GOOD_WEIGHT,
     PerUnitFit,
     ResidualSignal,
-    compute,
+    guess_addition,
+    guess_multiplier,
     per_unit_fit,
-    per_unit_land_evidence,
+    preview,
     residual_signal,
 )
 from ..session import Session
@@ -758,20 +758,16 @@ class AdjustmentDialog(QDialog):
         """
         if self._base_table is None:
             return
-        dataset = self._session.dataset
         if not self.filters.complete:
             self.guess_info.setText("Finish the condition(s) first.")
             return
-        units = dataset.unit_values(self._base_table.unit)[self._parcels]
-        land = evaluate(self._base_table, units, dataset.characteristic, self._parcels)
-        matched = self.filter_value().mask(self._parcels, dataset.characteristic)
-
+        matched = self.filter_value().mask(self._parcels, self._session.dataset.characteristic)
         if self.multiply.isChecked():
-            self._guess_multiplier(land, units, matched)
+            self._guess_multiplier(matched)
         elif self.add_per.isChecked():
             self._guess_per_unit(matched)
         else:
-            self._guess_addition(land, matched)
+            self._guess_addition(matched)
 
     def _guess_per_unit(self, matched: np.ndarray) -> None:
         fit = per_unit_fit(self._session, self._parcels[matched], self._base_table, self._per_key(),
@@ -789,43 +785,24 @@ class AdjustmentDialog(QDialog):
                      "consider a flat adjustment too.")
         self.guess_info.setText(text)
 
-    def _guess_addition(self, land: np.ndarray, matched: np.ndarray) -> None:
-        matched_lv = land[matched][~np.isnan(land[matched])]
-        rest_lv = land[~matched][~np.isnan(land[~matched])]
-        if not len(matched_lv) or not len(rest_lv):
-            self.guess_info.setText("Need parcels with a land value in both the matched group "
-                                    "and the rest of the neighborhood.")
+    def _guess_addition(self, matched: np.ndarray) -> None:
+        guess = guess_addition(self._session, self._parcels, self._base_table, matched)
+        if isinstance(guess, str):
+            self.guess_info.setText(guess)
             return
-        m_med, r_med = float(np.median(matched_lv)), float(np.median(rest_lv))
-        self.amount.setValue(r_med - m_med)
-        self.guess_info.setText(f"Aligns medians — matched {money(m_med)} → rest {money(r_med)} "
-                                f"({len(matched_lv):,} vs {len(rest_lv):,} valued parcels)")
+        self.amount.setValue(guess.amount)
+        self.guess_info.setText(f"Aligns medians — matched {money(guess.matched_median)} → rest "
+                                f"{money(guess.rest_median)} ({guess.n_matched:,} vs {guess.n_rest:,} "
+                                "valued parcels)")
 
-    def _guess_multiplier(self, land: np.ndarray, units: np.ndarray, matched: np.ndarray) -> None:
-        # Matched parcels' current per-unit table value.
-        table_ok = matched & ~np.isnan(land) & (units > 0)
-        if not table_ok.any():
-            self.guess_info.setText("No matched parcels with a land value and positive units.")
+    def _guess_multiplier(self, matched: np.ndarray) -> None:
+        guess = guess_multiplier(self._session, self._parcels, self._base_table, matched)
+        if isinstance(guess, str):
+            self.guess_info.setText(guess)
             return
-        table_pu = float(np.median(land[table_ok] / units[table_ok]))
-        if table_pu == 0:
-            self.guess_info.setText("Matched parcels' per-unit table value is $0 — can't compute a multiplier.")
-            return
-        # Matched parcels' market per-unit value (vacant + improved residuals).
-        mask = np.zeros(len(self._session.land_values), dtype=bool)
-        mask[self._parcels[matched]] = True
-        market = per_unit_land_evidence(self._session, mask, self._base_table.unit)
-        market = market[np.isfinite(market)]
-        if not len(market):
-            self.guess_info.setText("No usable sales on the matched parcels to calibrate against.")
-            return
-        market_pu = float(np.median(market))
-        if market_pu <= 0:
-            self.guess_info.setText("Market evidence gives a non-positive per-unit value — can't form a multiplier.")
-            return
-        self.amount.setValue(market_pu / table_pu)
-        self.guess_info.setText(f"Calibrates to market — table {money(table_pu)}/unit → "
-                                f"market {money(market_pu)}/unit ({len(market):,} sale observations)")
+        self.amount.setValue(guess.amount)
+        self.guess_info.setText(f"Calibrates to market — table {money(guess.table_per_unit)}/unit → "
+                                f"market {money(guess.market_per_unit)}/unit ({guess.n:,} sale observations)")
 
     def _accept(self) -> None:
         self.accept()
@@ -1160,13 +1137,9 @@ class LandTablePanel(QWidget):
         applied = self.session.land_values[self._parcels]
         self.applied_summary.setText(summarize(applied))
         if self.dirty:
-            parcels, preview = self.session.values_for(self.neighborhood, table)
-            land = self.session.land_values.copy()
-            land[parcels] = preview
-            mask = np.zeros(len(land), dtype=bool)
-            mask[parcels] = True
-            m = compute(self.session, mask, table.unit if table else None, land)
-            text = summarize(preview) + "<br>Ratio study: " + ratio_html(m.ratio)
+            draft = preview(self.session, self.neighborhood, table)
+            m = draft.metrics
+            text = summarize(draft.values) + "<br>Ratio study: " + ratio_html(m.ratio)
             if m.roll is not None:
                 text += "<br>Change from previous roll: " + roll_change_html(m.roll)
             self.draft_summary.setText(text)

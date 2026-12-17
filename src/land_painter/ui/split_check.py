@@ -23,11 +23,19 @@ from PySide6.QtWidgets import (
 from ..format import money, span
 from ..land_table import LOT
 from ..session import Session
-from ..split import LARGE, MEDIUM, MIN_GROUP, SplitCheck, Variance, split_check
+from ..split import (
+    APP,
+    IMPORTED,
+    LEAKAGE_FLAG,
+    MEDIUM,
+    MIN_GROUP,
+    SplitCheck,
+    Variance,
+    effect_level,
+    parcel_groups,
+    split_check,
+)
 from .colors import BAD, GOOD, MUTED
-
-IMPORTED, APP = "imported", "app"
-LEAKAGE_FLAG = 0.75  # building ω² at least this share of land ω² is highlighted
 
 EXPLAIN = (
     "What this checks: whether the current roll has loaded location value onto buildings instead of land.\n\n"
@@ -114,19 +122,8 @@ class SplitCheckDialog(QDialog):
         layout.addWidget(groups_box, 1)
         layout.addWidget(buttons)
 
-    def _groups(self) -> tuple[np.ndarray, dict[int, str]]:
-        session = self._session
-        if self.group_by.currentData() == IMPORTED:
-            codes = session.dataset.neighborhood_codes()
-            names = codes.drop_nulls().unique().sort().to_list()
-            index = {name: i for i, name in enumerate(names)}
-            ids = np.array([index.get(c, -1) if c is not None else -1 for c in codes.to_list()])
-            return ids, dict(enumerate(names))
-        model = session.neighborhoods
-        return model.assignment.astype(np.int64), {i: n.name for i, n in enumerate(model.neighborhoods)}
-
     def _run(self) -> None:
-        ids, names = self._groups()
+        ids, names = parcel_groups(self._session, self.group_by.currentData())
         self._show(split_check(self._session.dataset, self._session.land_values, ids, names,
                                self.unit.currentText()))
 
@@ -163,7 +160,7 @@ class SplitCheckDialog(QDialog):
                      money(g.app_land_per_unit, decimals=2)]
             for c, (value, text) in enumerate(zip(values, texts)):
                 item = (QTableWidgetItem(text) if c == 0  # numbers sort numerically, missing last
-                        else _NumericItem(text, -np.inf if value is None else float(value)))
+                        else NumericItem(text, -np.inf if value is None else float(value)))
                 self.groups.setItem(i, c, item)
         self.groups.setSortingEnabled(True)
 
@@ -179,7 +176,7 @@ class SplitCheckDialog(QDialog):
             out.append("Not enough data to measure this — it needs at least 2 neighborhoods with some "
                        "variation in their building-to-cost ratios.")
             return out
-        level = "large" if b.omega2 >= LARGE else "moderate" if b.omega2 >= MEDIUM else "small"
+        level = effect_level(b.omega2)
         color = GOOD if b.omega2 < MEDIUM else BAD
         verdict = (" Location value is likely being recorded as building, which under-assesses land in some "
                    "neighborhoods." if b.omega2 >= MEDIUM
@@ -200,7 +197,7 @@ class SplitCheckDialog(QDialog):
         return out
 
 
-class _NumericItem(QTableWidgetItem):
+class NumericItem(QTableWidgetItem):
     """A table cell that sorts by a number rather than its text."""
 
     def __init__(self, text: str, value: float):
@@ -208,6 +205,6 @@ class _NumericItem(QTableWidgetItem):
         self._value = value
 
     def __lt__(self, other):
-        if isinstance(other, _NumericItem):
+        if isinstance(other, NumericItem):
             return self._value < other._value
         return super().__lt__(other)

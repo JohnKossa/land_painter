@@ -34,6 +34,7 @@ from .sales import sales_in_scope
 K = 8  # neighbors per sale (fewer if the neighborhood has fewer eligible sales)
 WINDOW_DAYS = 90  # time control: neighbors sold within this many days are excluded
 PERMUTATIONS = 999
+SIGNIFICANCE = 0.05  # p-value below which clustering is highlighted
 SEED = 0  # fixed, so the same neighborhood always reports the same p-value
 _ROW_CHUNK = 1024  # rows of the distance matrix held at once
 _PERM_CHUNK = 128  # permutations evaluated at once
