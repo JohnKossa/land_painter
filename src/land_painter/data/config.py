@@ -28,6 +28,13 @@ FILL_NONE, FILL_ZERO, FILL_MEDIAN, FILL_VALUE = "none", "zero", "median", "value
 CONTINUOUS, CATEGORICAL, FLAG, WHEN, UNUSED = "continuous", "categorical", "boolean", "date", "unused"
 CHARACTERISTIC_KINDS = (CONTINUOUS, CATEGORICAL, FLAG, WHEN, UNUSED)
 
+# What a characteristic describes, so that a building's attributes are not offered as reasons to
+# adjust land. "other" is for accounting columns that aren't parcel attributes at all (ids, roll
+# values). Unknown is the default and costs nothing: every field starts there, is still offered,
+# and nothing has to be answered before working.
+LAND, BUILDING, OTHER, UNKNOWN = "land", "building", "other", "unknown"
+FIELD_CATEGORIES = (LAND, BUILDING, OTHER, UNKNOWN)
+
 
 @dataclass(frozen=True)
 class ColumnRef:
@@ -78,6 +85,9 @@ class ImportConfig:
     # session journal name characteristics by "path::column" as they were when the table was
     # made, so those keys are resolved through this map rather than rewritten.
     moved: dict[str, str] = field(default_factory=dict)
+    # "path::column" -> one of FIELD_CATEGORIES; a field not listed is unknown. None means the
+    # fields were never categorised (a session from before categories), as distinct from all unknown.
+    field_categories: dict[str, str] | None = None
 
     # --- Files by role ------------------------------------------------------------
 
@@ -121,6 +131,11 @@ class ImportConfig:
             (f"{new}::{k.split('::', 1)[1]}" if k.split("::", 1)[0] == old else k): v
             for k, v in self.characteristic_kinds.items()
         }
+        if self.field_categories is not None:
+            self.field_categories = {
+                (f"{new}::{k.split('::', 1)[1]}" if k.split("::", 1)[0] == old else k): v
+                for k, v in self.field_categories.items()
+            }
         if old != new:
             self.moved = {k: (new if v == old else v) for k, v in self.moved.items()}
             self.moved[old] = new
@@ -144,6 +159,10 @@ class ImportConfig:
             return key
         path, column = key.split("::", 1)
         return f"{self.moved[path]}::{column}" if path in self.moved else key
+
+    def category_of(self, key: str) -> str:
+        """The category of a characteristic key (resolved for a moved file); UNKNOWN when unset."""
+        return (self.field_categories or {}).get(self.resolve_field(key), UNKNOWN)
 
     def add_attribute_file(self, path: str, key_column: str, kinds: dict[str, str]) -> None:
         """Add a parcel attribute file joined on ``key_column``; ``kinds`` maps its columns to
@@ -178,6 +197,7 @@ class ImportConfig:
             cleaning={k: Cleaning(**c) for k, c in d["cleaning"].items()},
             characteristic_kinds=d["characteristic_kinds"],
             moved=d.get("moved", {}),  # added later
+            field_categories=d.get("field_categories"),  # added later still
         )
 
 

@@ -9,7 +9,20 @@ import polars as pl
 
 from ..land_table import LOT, UNIT_PREFIX, default_field_label
 from ..parcels import ParcelLayer, load_parcels
-from .config import CATEGORICAL, CONTINUOUS, FLAG, SALE_PRICE, WHEN, Cleaning, ImportConfig, unit_field
+from .config import (
+    BUILDING,
+    CATEGORICAL,
+    CONTINUOUS,
+    FLAG,
+    LAND,
+    OTHER,
+    SALE_PRICE,
+    UNKNOWN,
+    WHEN,
+    Cleaning,
+    ImportConfig,
+    unit_field,
+)
 from .review import (
     WARNING,
     DataError,
@@ -136,6 +149,19 @@ class Dataset:
     def filter_fields(self) -> list[tuple[str, str, str]]:
         """(key, label, kind) for each characteristic an adjustment can filter on, sorted by label."""
         return self._labeled_fields(FILTER_KINDS)
+
+    def field_category(self, key: str) -> str:
+        """What a characteristic describes: land, building, other or unknown. A unit of measure is land."""
+        return LAND if key.startswith(UNIT_PREFIX) else self.config.category_of(key)
+
+    def not_land_fields(self) -> frozenset[str]:
+        """The filter fields categorised as building or other: not reasons to adjust land."""
+        return frozenset(key for key, _, _ in self.filter_fields() if self.field_category(key) in (BUILDING, OTHER))
+
+    def filter_fields_land_first(self) -> list[tuple[str, str, str]]:
+        """``filter_fields`` with land fields first, then unknown, then building and other, each by label."""
+        order = {LAND: 0, UNKNOWN: 1, BUILDING: 2, OTHER: 3}
+        return sorted(self.filter_fields(), key=lambda f: (order[self.field_category(f[0])], f[1].lower()))
 
     def numeric_fields(self) -> list[tuple[str, str]]:
         """(key, label) for each numeric field a per-unit addition can count: the mapped

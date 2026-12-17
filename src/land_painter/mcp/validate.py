@@ -13,9 +13,25 @@ from __future__ import annotations
 import math
 
 from ..data.config import CONTINUOUS
-from ..land_table import ADD, IN, MULTIPLY, OPS, RATE_MODELS, Adjustment, Condition, Filter, FlatRate, LandTable
+from ..land_table import (
+    ADD,
+    IN,
+    LOT,
+    MULTIPLY,
+    OPS,
+    Adjustment,
+    Condition,
+    Filter,
+    FlatRate,
+    LandTable,
+    MarginalRate,
+)
 
 OP_ALIASES = {"!=": "≠", "<>": "≠", "==": "="}
+MAX_BREAKPOINTS = 12  # as many as the land table panel's editor offers
+FLAT_FORM = "{\"type\": \"flat\", \"rate\": <dollars per unit>}"
+MARGINAL_FORM = ("{\"type\": \"marginal\", \"rates\": [<one per stretch of size>], \"breakpoints\": [<sizes, "
+                 "ascending>]}")
 INFORMATIONAL = {"description", "matches"}  # added to tables we return; ignored when sent back
 
 
@@ -144,6 +160,49 @@ class _Reader:
             return None
         return Adjustment(condition, kind, float(d["amount"]), name.strip(), per, float(above) if per else 0.0)
 
+    def rate(self, rate, unit: str | None) -> FlatRate | MarginalRate | None:
+        """A flat rate (a bare number is accepted) or a marginal rate table."""
+        if _is_number(rate):
+            rate = {"type": FlatRate.type, "rate": rate}
+        if not isinstance(rate, dict):
+            self.fail(f"rate must be {FLAT_FORM} or {MARGINAL_FORM}")
+            return None
+        kind = rate.get("type", MarginalRate.type if "rates" in rate else FlatRate.type)
+        if kind == FlatRate.type:
+            if not _is_number(rate.get("rate")) or rate["rate"] < 0:
+                self.fail("rate.rate must be a number, 0 or more (dollars per unit)")
+                return None
+            return FlatRate(float(rate["rate"]))
+        if kind != MarginalRate.type:
+            self.fail(f"rate.type must be \"flat\" or \"marginal\" (got {kind!r}): {FLAT_FORM} or {MARGINAL_FORM}")
+            return None
+        before = len(self.errors)
+        unknown = set(rate) - {"type", "rates", "breakpoints", "intercept"}
+        if unknown:
+            self.fail(f"Unknown key(s) in a marginal rate: {', '.join(sorted(unknown))}")
+        if unit == LOT:
+            self.fail("A marginal rate needs a unit of measure with sizes: every parcel is 1 Lot, so use a flat "
+                      "rate with Lot")
+        rates, breakpoints, intercept = rate.get("rates"), rate.get("breakpoints", []), rate.get("intercept", 0)
+        if not isinstance(rates, list) or not rates or not all(_is_number(r) and r >= 0 for r in rates):
+            self.fail("rate.rates must be a list of numbers, 0 or more: the dollars per unit on each stretch of size")
+            rates = None
+        if not isinstance(breakpoints, list) or not all(_is_number(b) for b in breakpoints):
+            self.fail("rate.breakpoints must be a list of sizes")
+            breakpoints = None
+        elif any(b <= a for a, b in zip([0, *breakpoints], breakpoints)):
+            self.fail("rate.breakpoints must be above 0 and ascending")
+        elif len(breakpoints) > MAX_BREAKPOINTS:
+            self.fail(f"A marginal rate has at most {MAX_BREAKPOINTS} breakpoints (got {len(breakpoints)})")
+        if rates is not None and breakpoints is not None and len(rates) != len(breakpoints) + 1:
+            self.fail(f"rate.rates needs one more entry than rate.breakpoints: a rate up to each breakpoint and one "
+                      f"beyond the last (got {len(rates)} rates for {len(breakpoints)} breakpoints)")
+        if not _is_number(intercept) or intercept < 0:
+            self.fail("rate.intercept must be a number, 0 or more: dollars every parcel starts from")
+        if len(self.errors) > before:
+            return None
+        return MarginalRate(rates, breakpoints, intercept)
+
     def table(self, d, rate_optional: bool = False) -> LandTable | None:
         if not isinstance(d, dict):
             self.fail("A land table must be an object with \"unit\", \"rate\" and \"adjustments\" (or null for none)")
@@ -158,16 +217,7 @@ class _Reader:
             self.fail(f"unit {d.get('unit')!r} is not one of this session's units: {', '.join(units)}")
         rate = d.get("rate")
         self.has_rate = rate is not None
-        if rate is None and rate_optional:
-            rate = 0
-        if _is_number(rate):
-            rate = {"type": FlatRate.type, "rate": rate}
-        if not isinstance(rate, dict) or rate.get("type", FlatRate.type) not in RATE_MODELS:
-            self.fail("rate must be {\"type\": \"flat\", \"rate\": <dollars per unit>}")
-            rate = None
-        elif not _is_number(rate.get("rate")) or rate["rate"] < 0:
-            self.fail("rate.rate must be a number, 0 or more (dollars per unit)")
-            rate = None
+        model = FlatRate(0.0) if rate is None and rate_optional else self.rate(rate, unit)
         adjustments = d.get("adjustments", [])
         if not isinstance(adjustments, list):
             self.fail("adjustments must be a list")
@@ -177,7 +227,7 @@ class _Reader:
                                                              else "")) for i, a in enumerate(adjustments)]
         if self.errors:
             return None
-        return LandTable(unit, FlatRate(float(rate["rate"])), tuple(read))
+        return LandTable(unit, model, tuple(read))
 
 
 def land_table(dataset, data) -> LandTable | None:

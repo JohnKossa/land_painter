@@ -1,6 +1,6 @@
 # MCP Server — Design
 
-Status: **phases 0 to 3 are built** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; Full access: the editing tools, the access switch, attribution and the mid-edit refusals; then the changes from the first county-scale run: a session id, smaller results, the arithmetic tools and batch edits). The changes that run asked of the app itself (both markets in Guess and the ranking, field categories) are planned, not built. Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
+Status: **phases 0 to 3 are built, steps A and B from the second run, marginal rate tables in the app and the tools, the size fit, and step E (both markets, field categories, Check against market)** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; Full access: the editing tools, the access switch, attribution and the mid-edit refusals; then the changes from the first county-scale run: a session id, smaller results, the arithmetic tools and batch edits). The changes that run asked of the app itself (both markets in Guess and the ranking, field categories) are planned, not built. Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
 
 # Purpose
 
@@ -203,9 +203,9 @@ The journal's own format (`LandTable.to_dict`), so there is one representation e
 }
 ```
 
-`land value = rate(units) × Π(multipliers) + Σ(additions)`. Every table returned to the model also carries a readable `description` of each adjustment and how many parcels it `matches`; those two keys are ignored when a table is sent back, so a returned table can be edited and returned.
+`land value = rate(units) × Π(multipliers) + Σ(additions)`. The rate is flat, as above, or a marginal rate table: `{"type": "marginal", "rates": [4, 1.5, 0.4], "breakpoints": [10000, 40000], "intercept": 0}` values the first 10,000 units at 4, the next 30,000 at 1.5 and the rest at 0.4 (see [the design](#the-design)). Every table returned to the model also carries a readable `description` of each adjustment and how many parcels it `matches`; those two keys are ignored when a table is sent back, so a returned table can be edited and returned.
 
-A table a model sends is held to what the land table panel can build, so the human can always open and edit it: a known unit, a flat rate of 0 or more, at least one filter term per adjustment, filter fields from the characteristics (a unit of measure can be the `per` of an addition, but not a filter field, because the panel's filter editor doesn't offer units), comparison operators on continuous fields and `in` on the others. Every problem is reported at once.
+A table a model sends is held to what the land table panel can build, so the human can always open and edit it: a known unit, a flat rate of 0 or more or a marginal rate table the editor could draw, at least one filter term per adjustment, filter fields from the characteristics (a unit of measure can be the `per` of an addition, but not a filter field, because the panel's filter editor doesn't offer units), comparison operators on continuous fields and `in` on the others. Every problem is reported at once.
 
 ## Results
 
@@ -240,7 +240,7 @@ A table a model sends is held to what the land table panel can build, so the hum
 | `split_check` | The land/building split check on the current roll | `split.split_check` |
 | `query_parcels` | Parcel rows by neighborhood, filter (same grammar as adjustments) or keys: units, land value and its components (base, multiplier, addition), roll values, cost, chosen fields. Always returns the match count, so it also answers "how many parcels match this filter?" | `Dataset`, `land_table.components` |
 | `get_parcel` | The parcel details panel: every attribute beside its neighborhood norm with the "unusual" flags, the value breakdown with which adjustments matched, and the parcel's sales | `parcel_details` |
-| `query_sales` | The sales pane: price, date, type, flag, land ratio, price per unit, neighborhood. Filter by neighborhood, type, flag, date range, or "land value over price" | `sales`, `metrics.over_price_sales` |
+| `query_sales` | The sales pane: price, date, type, flag, land ratio, price per unit, neighborhood, roll land value, and chosen fields of the sold parcel. Filter by neighborhood, a parcel filter, type, flag, date range, or "land value over price" | `sales`, `metrics.over_price_sales` |
 
 ## Checking a land table (read-only what-ifs)
 
@@ -262,7 +262,8 @@ Full access only. They are always in the tool list, because without streaming th
 | Tool | Effect |
 |---|---|
 | `set_land_table` | Apply a table to a neighborhood (or remove it with `null`) as one journaled, undoable action. Rationale required. Returns a one-line summary of the neighborhood after the edit and the table's hash, not the table and metrics over again |
-| `set_land_tables` | Apply tables to many neighborhoods as one action, so one undo takes back the whole batch. Named tables, then an edit per neighborhood with its own rate. All or nothing. Rationale required |
+| `set_land_tables` | Apply tables to many neighborhoods as one action, so one undo takes back the whole batch. Named tables, then an edit per neighborhood with its own rate; an edit with only a rate keeps the neighborhood's table. All or nothing. Rationale required |
+| `flag_sales` | Disqualify sales, mark them known good, or clear a flag, as one action. By sale id or by a selection (neighborhood, filter, type, date range). Rationale required |
 | `apply_land_table_to_children` | The existing "apply to all children" action. Rationale required |
 | `undo_own_action` | Undo the latest action, only if a model made it. Never undoes the human's work: once the human has done anything since, it is refused |
 
@@ -505,6 +506,299 @@ The last row went the wrong way: seven more tools and the new arguments cost abo
 
 **Not yet tried:** any of this in the real window from a real client, or on a real county. The timings of the new tools on a large session are unmeasured.
 
+## The second run: what it showed
+
+Nothing in this section is built. What was decided from it is marked, and [the plan](#the-plan-from-here) is at the end. After phase 3 a long-context model ran a regional job on the Lee County session (the barrier islands; 185 tables applied in batches) and was asked the same questions (`tmp/Claude_mcp_feedback_2.txt`). It was then asked to try the five tools it hadn't used.
+
+**The headline:** the write side now carries the work and the analysis side still doesn't. The model again did its modelling offline, in Python, from the parquet files, and used the tools to find things, preview, apply and verify. A model without a sandbox would have stalled, or tuned every rate to two or three sales with `solve_rate`.
+
+**What worked:** batch preview and apply in the named-tables shape, with one undo and the pooled before and after; figures that matched its offline arithmetic to the decimal; `pooled_ratio_study` with the roll on the same sales; `parcel_filter` to find a place with no neighborhood named for it (a census tract found Sanibel); and the server instructions, three of which ("two markets", "few sales, say so", "a $0 rate can be deliberate") it says changed what it did.
+
+**One thing it got wrong:** that only `summarize_sales` takes a date range. `query_sales` does too.
+
+### The biggest finding: size curves
+
+The model built each land table as about fifteen size bands, generated and pasted by hand, because a land table has only a flat rate. It asks for "built-in size curves, so a table is three numbers and not fifteen bands".
+
+**Decided: land tables get a marginal rate table.** Many jurisdictions value land this way, and assessors would want it as much as a model does. It is a feature of the app, which the tools then expose; it is not an MCP feature.
+
+* **What it is.** The rate is no longer one number. The size axis is cut at breakpoints, and each stretch has its own marginal rate (its slope): the first 10,000 sq ft at $4.00, the next 30,000 at $1.50, everything above at $0.40. A parcel's base value is the sum over the stretches it reaches, so value rises continuously with size and never jumps at a breakpoint. The same thing can be written as points (size, dollars) joined by straight lines. A flat rate is the case with no breakpoints.
+* **Where it sits.** A second rate model beside `flat` in `land_table.RATE_MODELS`. Adjustments apply as now: base value × multipliers + additions.
+* **For a model,** a table becomes a handful of numbers, and a batch across a region is small enough to send once.
+
+#### The design
+
+**What is stored.** Rates and breakpoints, applied marginally, with an intercept:
+
+```json
+{"type": "marginal", "rates": [4.00, 1.50, 0.40], "breakpoints": [10000, 40000], "intercept": 0}
+```
+
+* There is always one more rate than there are breakpoints: the last rate runs on beyond the last breakpoint.
+* **The intercept** is a value every parcel starts from before any units are counted (a site value). It defaults to $0, which is the usual case. Like the rest of the base value, it is scaled by the table's multipliers.
+* No breakpoints is a flat rate.
+* **Each neighborhood holds its own whole curve,** as it holds its own table today. A region-wide shape with a level per neighborhood is the same curve scaled: every rate and the intercept times a factor.
+* **Not offered for the Lot unit,** where every parcel is 1 and a curve means nothing.
+* CHD will rise under a curve, because value per unit falls with size by design. Understood and expected; its target isn't changed.
+
+**The editor.** In the land table panel:
+
+* "Rate model" becomes a dropdown: Flat rate, Marginal rate. Marginal rate is disabled when the unit is Lot.
+* Choosing Marginal rate puts a figure directly underneath: the neighborhood's sales, size against price, with the curve drawn over them. Switching from a flat rate starts as one stretch at that rate, so no value changes until something is edited.
+* A numeric entry sets the number of breakpoints. A breakpoint that is added lands on the curve as it stands, so adding one changes nothing until it is moved.
+* A breakpoint is dragged in both directions: across for its size, up and down for its dollar value.
+* Touching a point puts its size and dollar value into two boxes below the figure, so a clean number can be typed instead of dragged to.
+* Switching back to Flat rate turns the curve into one rate: the rate from its low point to its last corner. (Its first rate was the other candidate; it overstates every parcel but a small one.)
+
+Also agreed for the editor:
+
+* **A dragged point moves alone.** The points after it keep their dollar values, so the two rates either side of it change and nothing else does.
+* **A handle for the last rate** at the right edge of the figure, moving only up and down, since the stretch beyond the last breakpoint has no point of its own.
+* **Limits:** a breakpoint can't cross its neighbours, and a point can't drop below the one before it (a negative rate). A rate that rises with size is allowed, and flagged.
+* **A third box, the stretch's rate,** beside size and dollars, because a clean dollar value rarely gives a clean rate.
+* **Sales are plotted with the table's adjustments taken out,** so they can be compared with the curve, which is the base value. Otherwise every lake sale sits 30% above the line and looks like a bad fit.
+* **Vacant prices and improved residuals in different colours,** each able to be hidden (the both-markets decision).
+* **A log option on the size axis,** and a strip showing where the neighborhood's parcels fall, since sizes are heavily skewed.
+* **A "scale all rates" control,** which is how a level is set.
+
+**What else has to learn about it** (none of it done):
+
+* Wherever one rate is shown or assumed: the neighborhood tree and the metrics list's rate column, the export (`export.py` reads `rate.rate`), the land table panel's load and save, the multiplier Guess.
+* `solve_rate` solves for a flat rate. For a curve it should solve the scale.
+* The tools: the table JSON and its validation, a `scale` on batch edits in place of `rate`, and the size fit (step D).
+
+#### As built so far
+
+**The rate model:** `land_table.MarginalRate`, registered in `RATE_MODELS`, so a table with one evaluates, journals, saves, reopens and undoes like any other, and every metric runs on it. It gives its corners as points and is rebuilt from them (what the editor drags), takes a new breakpoint on the curve as it stands, drops one leaving the other corners in place, is scaled, and gives the one rate from its low point to its last corner.
+
+**The editor,** in the land table panel, as designed above:
+
+* The figure is `ui/rate_curve.py`, drawn with `QPainter` like the histogram slider, so there is no plotting dependency. Vacant sales are filled green dots and improved sales open blue circles; the curve and its handles are in the draft's amber; the last-rate handle is a diamond.
+* What it plots comes from `metrics.base_value_evidence`: each usable sale directly in the neighborhood as (units, the base value it implies), which is its market land value less the table's additions, divided by its multipliers.
+* The chart runs to the 98th percentile of sizes and values. Sales beyond that are counted in a corner ("2 sales off the chart"), not drawn. The range is not refitted while a handle is being dragged, so the axes don't move under the cursor.
+* Dragging updates the draft at once and runs the costly preview after a pause, as typing an adjustment's amount does.
+* Under the figure, the table in words ("$1,500 to start, then $2.60 to 7,000 · $1.60 to 11,000 · $0.90 beyond"), with a line in amber where a rate rises with size.
+* **Switching back to a flat rate** takes the rate from the curve's low point to its last corner, not its first rate.
+* **Adding a breakpoint** with the numeric entry puts it at a round number in the middle of the widest stretch in view. **Removing** takes out the selected breakpoint, or the last when none is selected. At most 12.
+* Choosing Marginal rate takes the Lot unit off offer, and the Lot unit takes Marginal rate off offer.
+* A typed value takes effect when it is finished (Enter or leaving the box), not per keystroke.
+
+**Two things about the intercept** that follow from where it sits and could be otherwise: it is scaled by the table's multipliers (a $15,000 intercept under a ×1.3 lake adjustment is $19,500), and a parcel with zero units is worth the intercept.
+
+**In the tools:**
+
+* **The table JSON** takes a marginal rate where it takes a flat one: `{"type": "marginal", "rates": [4, 1.5, 0.4], "breakpoints": [10000, 40000], "intercept": 0}`. What a tool returns can be sent straight back. It is held to what the editor can build: rates and intercept of 0 or more, breakpoints above 0 and ascending, one more rate than breakpoints, at most 12 breakpoints, and not with the Lot unit. Every problem is reported at once.
+* **`scale` on a batch edit,** in place of `rate`: a factor on the table's rate. Name the curve once under `tables` and give each neighborhood its level with `scale`; or leave `table` out and give only `scale`, which keeps the neighborhood's own table, curve and all, and moves its level. It works on a flat rate too. A single `rate` against a marginal table is refused, since it would replace the curve, and the refusal says to use `scale`.
+* **`solve_rate`** solves a marginal table's level: the scale that puts the median ratio on target, with the shape kept. `solves` says which was solved, `rate` or `scale`, and the answer is in the field of that name. A flat rate is solved as before.
+* **Rows that show a rate** (`list_neighborhoods`, `list_neighborhood_metrics`) show null for a marginal table and add `"rate_model": "marginal"`, on those rows only, so a null rate isn't read as no table.
+* **The instructions** describe a marginal rate table, say to prefer one to a ladder of size adjustments, and say that a region usually shares a shape with a level per neighborhood.
+* **The export** writes a marginal table's rates, breakpoints and intercept as JSON in a `rate_table` column of the land tables file. The per-parcel `rate` column is empty under a curve, where no one rate applies; `base_value` has the curve's value.
+
+**Not done:**
+
+* The multiplier Guess, and the app's own Check against market, are unchanged: both work from land values, so they run on a marginal table, but neither has been looked at with one.
+* The editor has been driven by tests and looked at as an offscreen rendering, not used by hand. The tools have not been tried from a real client.
+* The tool list is 50,700 characters with the marginal rate in the table schema (47,700 before).
+
+A session with a marginal table in it won't open in a build from before this.
+
+### Small fixes (agreed)
+
+| Where | Change | Why |
+|---|---|---|
+| `query_sales` | Take `filter` and `fields`, as `query_parcels` does | "I couldn't get sale rows with parcel attributes for a place." The gap that sent it to the files |
+| Batch results | By default the pooled line and only the neighborhoods that are flagged or changed most; every row on request | 185 edits returned about 40,000 characters, which is the size budget, one line per neighborhood |
+| New `set_rates` | Change the rate of many neighborhoods and leave their adjustments alone | Re-levelling a region meant sending every adjustment again to change only rates |
+| Roll figures | The roll's full ratio study wherever only its median is given (`summarize_sales`) | Its post-hurricane roll figures were its own, not the app's |
+| `split_check` | The neighborhood filters the lists have | It could only page the county list from the top, and found its neighborhoods by luck |
+| `split_check` | Mark a row that looks like a data problem | The top row was at 20 times cost with nothing to say so |
+| `check_adjustment_against_market` | Refuse below a minimum number of sales with the amenity; lead with a one-line verdict | It returned an upper bound of +12,600% from 2 sales of 24. A small model would quote the point estimate |
+| `compare_neighborhoods` | Sales against parcels within each group only, when that is what is asked; a vacant-only choice | Three neighborhoods returned all 15 pairings |
+| `get_spatial_clustering` | Say why the null mean isn't near zero | −0.34 against a null of −0.19 is hard to read |
+| Server instructions | A worked recipe (find the place, check the roll's benchmark, pick a structure, propose rates, preview, compare to the roll, apply), and "compare neighborhoods before borrowing one's numbers for another" | It borrowed Sanibel's relationship for Captiva and found afterwards that they differ |
+| Refusals and notes | Say what to do next: "3 sales: this rate is not supported; use the regional level" | For a model that would otherwise take the number |
+
+### Decided
+
+1. **An edit may name its neighborhood as well as number it.** The model inferred ids from the sorted order of names instead of looking them up, which holds for imported neighborhoods and breaks after any split. An edit can carry the neighborhood's `name` beside its id and is refused when they don't match. Names alone are not accepted, since two neighborhoods can share one.
+2. **Sale flagging from the MCP:** at Full access only, with a rationale, journaled and undoable like a table edit, attributed in the Undo menu the same way. Moved here from Later candidates.
+3. **No date filters on the metric tools.** The app has no date filter, so those would be figures the user can't see in the window. The app's way to leave sales out is to disqualify them, which item 2 lets a model do. `summarize_sales` by period stays, as a way of looking.
+4. **Modelling goes into the app, not out to files.** The preference is for a model to show its work by pointing at the application, not to do everything out of band. So the tools a model lacked are built as things the app computes and can show, which a model then calls:
+   * a fit of the size curve (the marginal rate table's breakpoints and slopes) for a neighborhood or a set of them, from vacant sales, from improved sales, and from the roll, each separately;
+   * a rate proposer: given a structure and a set of neighborhoods, levels from the roll's level and the sales evidence, shrunk towards the region where a neighborhood has few sales, with leave-one-out statistics beside the in-sample ones;
+   * roll replication: the unit and structure that best reproduce the previous roll in a neighborhood, with the roll's typical level and class discounts.
+
+   The size fit comes first, with the marginal rate table, since the editor's scatterplot is where it would be shown. The other two need the method settled by the appraiser before anything is built.
+5. **Not now:**
+   * *A sales export to a file.* It makes out-of-band work safe, which is the opposite of what is wanted. It stays under Later candidates.
+   * *A preview token.* `set_rates` and the marginal rate table remove most of the payload that was being sent twice. Look again if they don't.
+   * *Pooled versions of the single-neighborhood tools.* With phase 4, since the ranking is being reworked there anyway.
+
+### Still undecided
+
+* **Field keys with the file path.** Decided against in phase 3, and this is the second model to name it the main source of bulk, three times in one round. Still not settled: a shorter key is one more name for a model to keep straight.
+
+### The plan from here
+
+| Step | What | Touches |
+|---|---|---|
+| **A. Small fixes** (built) | The table of small fixes above; `name` beside id on edits; rate-only edits | MCP only |
+| **B. Sale flags** (built) | A tool to flag sales (disqualify, known good, clear) with a rationale, at Full access; the window refreshes as it does for the user's flagging | MCP, a little of the window |
+| **C. Marginal rate tables** (built) | The rate model, its evaluation and storage; the editor with the sales scatterplot and draggable breakpoints; then the table JSON, validation, a `scale` on batch edits and `solve_rate` for it. See [the design](#the-design) | The app, the session file, then MCP |
+| **D. Size fit** (built) | The curve fitted from each market and from the roll, shown in the editor and returned by a tool | Core, the editor, MCP |
+| **E. Both markets and field categories** (built) | Phase 4 as already recorded: two figures in Guess and the ranking, field categories at import, the amenity check's scope and verdict | The app, the session file, MCP |
+| **F. Rate proposer, roll replication** | After the method is settled | Core, a view in the app, MCP |
+
+A and B are built (below). C is the one that changes what a land table is, and D, and much of F, wait on it.
+
+### Step E: what was decided, and what is built
+
+Step E is three pieces, all built: both markets in Guess and in the ranking, field categories, and Check against market. None has been used by hand or on a county yet.
+
+#### Decided
+
+Items the appraiser answered are marked. The rest are the recommendations put to them, which they did not object to; they should be checked when each piece is used.
+
+**Guess**
+
+1. Two lines in the adjustment dialog, one for vacant sales and one for improved, each with a Use button. No figure is filled in until one is chosen.
+2. A market with too few sales is still shown, greyed, with its count. Use is off below 3 sales.
+3. The multiplier and the per-unit addition both rest on sales, so both are split. The flat addition compares land values inside the neighborhood and uses no sales, so it stays one figure.
+4. Each multiplier figure shows the matched sales' median ratio now and with it.
+
+**Ranking**
+
+5. *(Answered.)* A strength in each market, in two columns, sorted by the vacant one, or by the improved one where the neighborhood has too few vacant sales, saying which. The other candidate was one strength weighted by each market's share of its population that sold (vacant sales ÷ vacant parcels against improved sales ÷ improved parcels). The simpler rule was chosen as cleaner, with the note that it will have edge cases; both columns are always shown so those can be seen.
+6. A category needs 3 sales to count in a categorical field's ranking.
+7. Each row says where the effect is: the category that stands furthest from the rest, or the cut across which the residuals differ most.
+8. Numeric fields that track each other almost exactly are one row, naming the others.
+
+**Field categories**
+
+9. *(Answered.)* Land, building, unknown, and a fourth for accounting variables that aren't parcel attributes at all (ids, roll values a user has typed as characteristics): "other".
+10. *(Answered.)* The pre-filled guess: a field that is empty or zero on nearly every vacant parcel is probably a building field. A vacant parcel is one with a depreciated cost of zero where cost is mapped, and one with a vacant sale otherwise; "nearly every" is 95%. It is a guess for the user to correct, not a ruling.
+11. A category column in the import review screen's field table, pre-filled, with nothing required.
+12. Building and other fields are left out of the ranking, and listed last (not hidden) where a filter's field is chosen.
+13. *(Answered.)* A model that puts a building field in a land table is warned in the preview, not refused. The assessor knows their data better than the app does.
+14. A category can be changed later in the Data Sources dialog, without a rebuild, since it changes what is offered and no value.
+15. A session from before categories gets the guess when it is opened, and unknown for the rest.
+
+**Check against market**
+
+16. A third scope in the app's dialog beside "this neighborhood" and "all": this neighborhood's parent and everything under it. The tool takes a list of neighborhoods.
+17. The app's dialog gets the verdict line and the 5-sale minimum the tool has, so the two agree.
+18. The tool is renamed `check_land_building_allocation`, which is what it answers. The dialog's button keeps its name.
+
+#### As built: both markets (items 1 to 8)
+
+In the core, so the app and the tools give the same answers:
+
+* **`metrics.guess_multiplier`** returns a figure for each market in place of one blended figure: the multiplier, the market's value per unit, the sales it rests on, and the matched sales' median ratio before and after. A market with nothing to say gives its reason.
+* **`metrics.per_unit_fit`** takes a market, and the dialog and the tool call it once for each.
+* **`metrics.residual_signal`** measures each field on the vacant sales and on the improved sales separately. A building attribute that is zero on all vacant land is constant there, so it has no vacant strength and drops out, where pooled it ranked first. Rows carry both strengths, where the effect is, and the twins folded in. It takes a set of fields to leave out, which the categories will use.
+
+In the app: the adjustment dialog's Guess shows the two lines with their Use buttons, and the ranking dialog has Vacant and Improved columns and a "Where the effect is" column.
+
+In the tools: `suggest_adjustment_amount` answers under `vacant` and `improved` for multiply and for add with per, and leaves `amount` null for those; `rank_adjustment_candidates` gives both strengths, `basis`, `where` and `also`, and returns 10 rows by default (20 before).
+
+**Differences from the decisions:** the per-unit figures don't show a median ratio before and after (item 4 is done for the multiplier only). A field is left out of the ranking only when it can't be measured on the basis market; until categories exist, a building field still ranks among the improved sales when the ranking falls back to them, and the tool's note says so.
+
+#### As built: Check against market (items 16 to 18)
+
+* **One reading, in one place.** `allocation.verdict` writes the sentence to read first, and the app's dialog and the tool both show it, in the same words. The dialog leads with it in bold.
+* **The 5-sale minimum is in the core** (`amenity_allocation`): with fewer than 5 improved sales on either side of the amenity there is no estimate, and the reason is given. Before, the tool applied it and the dialog didn't.
+* **An assessed-to-market share is not given** against a market premium that can't be told from zero, in either place.
+* **The middle scope.** The dialog has a third choice, the neighborhood's parent and everything under it, named for the parent ("Cape Coral and everything under it"), disabled for the root. The tool's `scope` takes `parent` too, and `neighborhoods` takes a list in its place, for a set the model and the appraiser have agreed are alike.
+* **The tool is `check_land_building_allocation`.** Its description says first what it answers and that it is not a check of an adjustment's size. `check_adjustment_against_market` is gone; a client must reconnect.
+* The tool's `neighborhoods` count is explained: the neighborhoods the sales are in, and only those with a land table count.
+
+#### As built: field categories (items 9 to 15)
+
+* **Stored** in the import configuration, with the session: `field_categories`, a category for each characteristic key; a field not listed is unknown. A session from before this has none, which is told apart from "all unknown".
+* **The guess** (`review.guess_field_categories`). From the mappings: a column also mapped as a unit of measure is land, as a cost is building, as a roll value or the neighborhood code is other. From the data: a field that is empty or zero on at least 95% of vacant parcels and filled in on at least half of built ones is building. A vacant parcel has a depreciated cost of zero, or, with no cost mapped, a vacant sale. It needs 20 vacant and 20 built parcels before it says anything from the data. Beyond the mapped units it never says land.
+* **At import,** the review screen's characteristics table has a "Describes" column, pre-filled from the guess. Nothing is required, and a choice the user has made is never overwritten by a later guess.
+* **Later,** File → Data Sources → Field categories… lists every characteristic with its category, a filter box, and "Guess the unknown ones". OK stores the choices at once: no rebuild, no recalculation, and not an undoable action, because nothing of value changes.
+* **An old session** gets the guess the first time it is opened, and that is saved, so a correction made afterwards stands.
+* **What a category changes.** Building and other fields are left out of the ranking of candidate fields, in the dialog and in `rank_adjustment_candidates` (which reports how many, and takes `every_field` to rank them anyway). Where a filter's field is chosen, land fields come first, then unknown, then building and other, marked "(building)" or "(other)" and not hidden.
+* **For a model:** `list_fields` gives each field's category. A previewed table with an adjustment on a building or other field comes back valid with a `warnings` entry naming the adjustment and the field and saying to check with the appraiser. It is not refused, and `set_land_table` applies it.
+
+**Differences from the decisions, and things found on the way:**
+
+* A file added later through Data Sources gets the "Describes" column too, but no guess: its fields start unknown.
+* Driving the real import wizard showed a wrong guess: the wizard suggests any column with "area" in its name as the Area unit, so a building's floor area was mapped as a unit and so called land. The data now outranks the unit mapping: a measure of land is not zero on vacant land.
+* The guess reads every characteristic column of every parcel-level file once. On a large county that is a noticeable pause on the review screen and on first opening an old session; it has not been timed on one.
+
+**Tested** as the other steps are, and the import wizard was driven offscreen through to the review screen with the new column. **Not yet tried** by hand or on a county.
+
+### As built: a region at once (the single-neighborhood tools)
+
+The second run's work was regional, and `rank_adjustment_candidates` and `get_spatial_clustering` took one neighborhood. Both now take `neighborhoods` (a list, with `include_children`) in place of `neighborhood`. No new tools.
+
+* **Each neighborhood's level is taken out first.** A residual is measured from its own neighborhood's median, in each market. Otherwise anything that differs between neighborhoods would rank, or cluster, simply because the neighborhoods sit at different levels, which is a question about rates and not about adjustments or location inside them.
+* **Ranking a region** (`metrics.pooled_residual_signal`): each neighborhood under its own applied table, both markets apart as for one neighborhood, the same exclusions, twins and "where". A neighborhood with one sale in a market has nothing left once its level is removed and is left out of that market. A candidate `table` is for one neighborhood only.
+* **Clustering over a region** (`spatial.residual_autocorrelation` with `by_neighborhood`): a sale's neighbors can lie across a boundary, so what is found is a pattern in space that the boundaries and tables don't explain. At most 5,000 vacant sales, because every sale is compared with every other.
+* **Where a cluster is.** When clustering is significant, for one neighborhood or a region, the result lists the five sales whose surroundings run highest and the five lowest, each with its parcel key, neighborhood, its own ratio against its neighborhood's median and its neighbors'. This is the part of the map to look at. It is given only for a significant result.
+
+**Not done:** `solve_rate` still takes one neighborhood. For a set, `fit_size_curve` already gives a level for each (with `breakpoints: 0` that is a flat rate and a scale per neighborhood), and levels that lean on the region where sales are thin are step F.
+
+The app's own metrics panel still tests the selected neighborhood only; the regional forms are in the tools and the core, with no view in the app.
+
+### As built (step D: the size fit)
+
+A marginal rate table fitted to the evidence, for one neighborhood or for a set sharing a shape, separately for each market. In the core (`size_fit.py`), in the editor, and as the tool `fit_size_curve`. 30 tools now. Driven by tests and synthetic data only: it has not been run on a county's sales.
+
+**The method.** These are choices, made so there was something to try; each could be otherwise, and they are the kind of thing an appraiser should have a view on.
+
+* **Evidence** is each point's base value, with its neighborhood's own adjustments taken out, against its size: a vacant sale's price, an improved sale's price less depreciated cost, or a parcel's previous roll land value. Each market is fitted on its own.
+* **Relative error.** The fit minimises the squared error of curve ÷ evidence − 1, so a small lot and a large tract count alike, as in a ratio study.
+* **Rates never rise with size.** A fitted curve's rates are 0 or more and fall or hold from each stretch to the next. That is a constraint, not a finding: it keeps noise from bending the curve, and it means a market where value per unit truly rises with size comes back as one rate. The editor can still draw a rising rate by hand.
+* **Breakpoints** at round sizes (two significant digits), chosen among the deciles of the evidence's sizes by trying every combination, then nudged among finer candidates. At most 4, because every combination is tried.
+* **No breakpoint that changes nothing.** Where the rates either side of a breakpoint come out equal it is dropped, so a fit can return fewer than were asked for.
+* **One round of trimming:** points more than 3 robust standard deviations from the curve, and more than 25% off it, are left out and the curve refitted.
+* **A set of neighborhoods shares the shape; each has a level.** The fit alternates between the shared curve and a level per neighborhood (the median of evidence ÷ curve there), with the levels scaled so their middle is 1. The levels are plain medians with no shrinkage: a neighborhood with two sales gets a level from two sales. Shrinking them towards the region is step F.
+* **The intercept** is fitted only when asked for.
+
+**What it reports:** the curve as a marginal rate ready to be a table's rate; how many points it rests on and how many were left out; the COD of curve ÷ evidence, and the same under the one rate fitted to the same points, so whether a curve buys anything can be seen; and, for a set, each neighborhood's scale and point count (the first 100, most points first), with a note when some rest on fewer than 5.
+
+**In the editor,** a "Fit curve to…" button beside "Scale all rates", with three choices: vacant sales, improved sales, the previous roll. It uses the number in the breakpoints entry (4 at most), takes the draft's adjustments out of the evidence as the figure does, replaces the draft's curve, and says underneath what it fitted to and the two CODs. Nothing is applied. When there is too little to fit, it says so and leaves the curve alone.
+
+**Timing:** under a second for 20,000 points in 300 groups with 4 breakpoints, on synthetic data.
+
+**Not done:** the figure doesn't draw the roll's points, or the three fits beside each other; a fitted curve replaces the draft's and the others can only be seen one at a time. The tool list is now 53,100 characters.
+
+### As built (steps A and B)
+
+29 tools: 24 that read or check, 5 that edit. Not yet tried in the real window or on a county.
+
+**Step A, as in the table of small fixes, with these differences:**
+
+* **There is no `set_rates` tool.** An edit in a batch may leave `table` out and give only a `rate`: the neighborhood keeps the table it has and gets the new rate. So re-levelling a region is `set_land_tables` with `{"neighborhood", "rate"}` edits, it can be previewed like any batch, and the tool list is one tool shorter. A neighborhood with no table to keep is an error for the whole batch.
+* **Batch results list the notable neighborhoods by default:** those with a statistic out of range, plus the 10 whose median moved most, worst first, at most 50. `show: "all"` lists every one. Either way the result says how many were left out and how many neighborhoods in the batch have no vacant sale to judge their table by.
+* **`name` is a check, not a way to address a neighborhood.** `set_land_table`, `apply_land_table_to_children` and each batch edit take it; a name that isn't the id's (ignoring case) refuses the edit and says to look the id up. The instructions now say never to work an id out from a name or a position.
+* **`query_sales`** takes `filter` and `fields`, and gives each sale's roll land value when one is mapped.
+* **`summarize_sales`** gives the previous roll's whole ratio study per group, as `previous_roll`, in place of its median.
+* **`split_check`** takes the neighborhood filters when grouped by the session's neighborhoods (only `name_contains` for the imported codes). They choose which groups are listed, each with its rank in the county; the statistics stay county-wide. A group whose building value is 10 times its cost or more, or a tenth or less, is marked `suspect`. That threshold is a guess, and the app's own split check doesn't mark anything.
+* **`check_adjustment_against_market`** leads with `verdict`, a sentence. With fewer than 5 sales on either side of the amenity it gives no estimate and says why. When the market premium can't be told from zero, `assessed_over_market` is null. These are in the tool only: the app's Check against market dialog still shows whatever the regression returns.
+* **`compare_neighborhoods`:** with sales against parcels, effect sizes are given only within each group unless `pairs: "all"`; `vacant_only` counts only vacant sales.
+* **`get_spatial_clustering`** says in its description to read rho against the null mean, and why that isn't zero.
+* **Instructions:** a six-step recipe for a regional job, including comparing neighborhoods before borrowing one's figures for another, and that sales are left out by disqualifying them, since the metrics have no date filter.
+* **Not done:** "refusals and notes that say what to do next" was done for `solve_rate`'s few-sales note and the new refusals only, not as a pass over every message.
+
+**Step B.** `flag_sales` sets disqualified, known_good or unflagged on sales named by `sale_id`, or selected as `query_sales` selects them (neighborhood, filter, type, date range, current flag), or both. With neither, nothing is flagged. It is one journaled action with the model's rationale, reads "Undo Flag Sales (client)" in the menu, is announced in the status bar, and `undo_own_action` takes it back. The window refreshes exactly as it does for the user's own flagging, which now goes through the same function.
+
+**The tool list** is 47,700 characters for 29 tools (44,700 for 28 before these steps). It reached 52,200 before the repeated arguments were cut down: a filter after the first is an object with a one-line description, and `session`, `expected_revision` and `name` are described briefly.
+
+### Confirmed from the first run
+
+`rank_adjustment_candidates` is still mostly noise, for the reason already recorded: improved sales are pooled in, and building and id fields are offered. `check_adjustment_against_market` is still the hardest to read. Both wait on phase 4.
+
+### What the tools found about the tables applied
+
+Recorded because they bear on work already in the session, not on the tools:
+
+* **Boca Grande.** `split_check` puts seven of its neighborhoods among the county's twelve highest for roll building value against depreciated cost (3.5 to 5 times; the county median is 1.11). Location value is sitting in the building figure there. The model's +20% follows ten vacant sales; the improved market points higher.
+* **Captiva.** Its level was set by borrowing Sanibel's vacant-to-improved relationship. `compare_neighborhoods` then showed Captiva's main gulf-front neighborhood is 43% small multi-family, against 2% for Sanibel's. The model calls its +14% shakier than it presented.
+
 ## Later candidates
 
 * **Pointing at the map:** select a neighborhood, highlight a set of parcels, zoom to them (the Compare tab already drives the map this way).
@@ -512,7 +806,6 @@ The last row went the wrong way: seven more tools and the new arguments cost abo
   * *Attribute-driven* edits need no spatial reasoning and could come first: split by filter, convert an adjustment to a child, merge two neighborhoods the Compare statistics show to be alike. They would arrive as copilot suggestions.
   * *Boundary* edits (where to draw a line, which parcels to move between siblings) need spatial inference. That takes new tooling before it is worth offering: map screenshots for vision models, and spatial summaries a text-only model can use (adjacency, contiguity, where ratios cluster within a neighborhood). Even then, expect it to work well only with a high-end vision model.
 * **Seeing the map:** return a screenshot of the map as an image. Mostly valuable as groundwork for boundary suggestions.
-* **Sale flags:** suggest disqualifications with a reason.
 * **Export** to a path the human approves.
 * **stdio bridge** for clients without HTTP support.
 
@@ -528,6 +821,8 @@ The last row went the wrong way: seven more tools and the new arguments cost abo
 # Open questions
 
 * The undecided items under [Planned (phase 3)](#planned-phase-3-from-the-first-county-scale-run).
+* Field keys with the file path, still.
+* The method behind a rate proposer and roll replication.
 
 ## Shelved
 

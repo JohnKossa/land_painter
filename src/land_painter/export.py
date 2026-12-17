@@ -15,6 +15,7 @@ anywhere (e.g. LibreOffice). Only applied land tables are exported.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import geopandas as gpd
@@ -51,7 +52,7 @@ def parcel_table(session) -> pl.DataFrame:
         u = dataset.unit_values(table.unit)[parcels]
         b, m, a = components(table, u, dataset.characteristic, parcels)
         units[parcels], base[parcels], multiplier[parcels], addition[parcels] = u, b, m, a
-        rate[parcels] = table.rate.rate
+        rate[parcels] = getattr(table.rate, "rate", np.nan)  # a marginal rate table has no single rate
         unit_name[parcels] = table.unit
 
     names = np.array([nb.name for nb in model.neighborhoods], dtype=object)
@@ -91,7 +92,10 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
             "parcels": int(counts[i]),
             "unit_of_measure": t.unit if t else None,
             "rate_model": t.rate.type if t else None,
-            "rate": t.rate.rate if t else None,
+            "rate": getattr(t.rate, "rate", None) if t else None,
+            # A marginal rate table has no single rate: its rates, breakpoints and intercept, as JSON.
+            "rate_table": json.dumps({k: v for k, v in t.rate.to_dict().items() if k != "type"})
+            if t and not hasattr(t.rate, "rate") else None,
             "adjustments": len(t.adjustments) if t else 0,
         })
         for order, adj in enumerate(t.adjustments if t else (), start=1):
@@ -119,7 +123,7 @@ def land_table_tables(session) -> tuple[pl.DataFrame, pl.DataFrame]:
             })
     table_schema = {"neighborhood": pl.String, "neighborhood_path": pl.String, "parent": pl.String,
                     "parcels": pl.Int64, "unit_of_measure": pl.String, "rate_model": pl.String,
-                    "rate": pl.Float64, "adjustments": pl.Int64}
+                    "rate": pl.Float64, "rate_table": pl.String, "adjustments": pl.Int64}
     adjustment_schema = {"neighborhood": pl.String, "neighborhood_path": pl.String, "order": pl.Int64,
                          "name": pl.String, "field": pl.String, "field_source": pl.String, "operator": pl.String,
                          "value": pl.Float64, "values": pl.String, "condition": pl.String, "effect": pl.String,

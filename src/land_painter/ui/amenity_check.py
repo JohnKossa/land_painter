@@ -23,14 +23,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..allocation import AmenityCheck, Premium, amenity_allocation
+from ..allocation import WITHIN, Z95, AmenityCheck, Premium, amenity_allocation, verdict
 from ..data.config import CONTINUOUS
 from ..format import money, percent, span
 from ..land_table import LOT, Adjustment, LandTable, excess_quantity
 from ..session import Session
 from .colors import BAD, GOOD, MUTED
 
-Z95 = 1.96
+ALL, PARENT, ONE = "all", "parent", "neighborhood"
 EXPLAIN = (
     "Fits ln(sale price), ln(land value) and ln(depreciated cost) on the same improved sales, with the chosen "
     "controls and (across neighborhoods) neighborhood fixed effects. Each amenity coefficient is shown as a "
@@ -56,7 +56,7 @@ def _pct(value: float) -> str:
 class AmenityCheckDialog(QDialog):
     # Remembered between openings within a session (control keys, scope)
     remembered_controls: set[str] | None = None
-    remembered_all: bool = True
+    remembered_scope: str = ALL
 
     def __init__(self, session: Session, neighborhood: int, draft: LandTable, adjustment: Adjustment,
                  label: str, parent=None):
@@ -72,16 +72,25 @@ class AmenityCheckDialog(QDialog):
         heading.setWordWrap(True)
 
         # Scope
+        model = session.neighborhoods
+        parent = model.neighborhoods[neighborhood].parent
         self.all_scope = QRadioButton("All neighborhoods, with neighborhood fixed effects (more sales)")
+        self.parent_scope = QRadioButton("Its parent and everything under it" if parent is None else
+                                         f"{model.neighborhoods[parent].name} and everything under it")
+        self.parent_scope.setToolTip("The neighborhoods around this one in the tree: more sales than this "
+                                     "neighborhood alone,\nfrom property that is more like it than the whole "
+                                     "county's.")
+        self.parent_scope.setEnabled(parent is not None)
         self.one_scope = QRadioButton("This neighborhood only")
         scope_group = QButtonGroup(self)
-        scope_group.addButton(self.all_scope)
-        scope_group.addButton(self.one_scope)
-        (self.all_scope if AmenityCheckDialog.remembered_all else self.one_scope).setChecked(True)
         scope_box = QGroupBox("Sales used")
         s_layout = QVBoxLayout(scope_box)
-        s_layout.addWidget(self.all_scope)
-        s_layout.addWidget(self.one_scope)
+        self._scopes = {ALL: self.all_scope, PARENT: self.parent_scope, ONE: self.one_scope}
+        for button in self._scopes.values():
+            scope_group.addButton(button)
+            s_layout.addWidget(button)
+        remembered = AmenityCheckDialog.remembered_scope
+        self._scopes[remembered if self._scopes[remembered].isEnabled() else ALL].setChecked(True)
 
         # Controls: units (sizes) and continuous characteristics
         dataset = session.dataset
@@ -163,7 +172,8 @@ class AmenityCheckDialog(QDialog):
         session, dataset = self._session, self._session.dataset
         chosen = self._chosen_controls()
         AmenityCheckDialog.remembered_controls = {key for key, _ in chosen}
-        AmenityCheckDialog.remembered_all = self.all_scope.isChecked()
+        scope = next(name for name, button in self._scopes.items() if button.isChecked())
+        AmenityCheckDialog.remembered_scope = scope
 
         controls = {}
         for key, text in chosen:
@@ -174,10 +184,13 @@ class AmenityCheckDialog(QDialog):
         parcels, preview = session.values_for(self._neighborhood, self._draft)
         land = session.land_values.copy()
         land[parcels] = preview
-        if self.all_scope.isChecked():
+        model = session.neighborhoods
+        if scope == ALL:
             mask = np.ones(len(land), dtype=bool)
+        elif scope == PARENT:
+            mask = model.subtree_mask(model.neighborhoods[self._neighborhood].parent)[model.assignment]
         else:
-            mask = session.neighborhoods.assignment == self._neighborhood
+            mask = model.assignment == self._neighborhood
         self._per_key = self.per.currentData()
         quantity = None
         if self._per_key is not None:
@@ -213,11 +226,12 @@ class AmenityCheckDialog(QDialog):
 
         scope = (f"{r.n_groups:,} neighborhoods (fixed effects)" if r.n_groups > 1 else "one neighborhood")
         controls = ", ".join(r.controls) if r.controls else "none"
-        lines = [f"{r.n_sales:,} improved sales ({r.n_amenity:,} with the amenity) across {scope}. "
+        # The reading first, in the same words a connected model is given, then what it rests on.
+        clear = r.problem is None and r.market_distinguishable
+        lines = [f"<b>{span(verdict(r), GOOD if clear else BAD)}</b>",
+                 f"{r.n_sales:,} improved sales ({r.n_amenity:,} with the amenity) across {scope}. "
                  f"Controls: {controls}."]
-        if r.problem:
-            lines.append(span(r.problem, BAD))
-        else:
+        if not r.problem:
             lines += self._reading(r)
             lines += self._per_unit_reading(r)
         self.summary.setText("<br>".join(lines))
@@ -254,9 +268,6 @@ class AmenityCheckDialog(QDialog):
     def _reading(r: AmenityCheck) -> list[str]:
         out = []
         market = r.market
-        if abs(market.t) < Z95:
-            out.append(span("The market premium isn't distinguishable from 0 with these sales (its range "
-                            "spans 0) — treat the comparison below with caution.", BAD))
         share = r.building_share
         if r.building is None:
             out.append("No depreciated cost is mapped, so the building side can't be checked.")
@@ -268,9 +279,10 @@ class AmenityCheckDialog(QDialog):
             out.append(f"Building share of the assessed premium: {span(f'{share * 100:.0f}%', color)}"
                        + (" — location value is likely booked as building." if share > 0.5 else ""))
         assessed = r.assessed_dollars
-        if assessed is not None and market.dollars != 0:
+        # Against a market premium that can't be told from zero, a share of it means nothing.
+        if assessed is not None and r.market_distinguishable and market.dollars != 0:
             same_sign = assessed * market.dollars > 0
-            color = GOOD if same_sign and 0.75 <= assessed / market.dollars <= 1.25 else BAD
+            color = GOOD if same_sign and WITHIN[0] <= assessed / market.dollars <= WITHIN[1] else BAD
             inner = (f"{assessed / market.dollars * 100:.0f}% of the market premium" if same_sign
                      else "opposite sign to the market")
             text = f"Assessed premium {money(assessed)} vs market {money(market.dollars)}: {span(inner, color)}"

@@ -27,19 +27,22 @@ import numpy as np
 import polars as pl
 
 from .. import compare as cmp
-from .. import groupby
-from ..actions import ApplyTableToChildren, SetLandTable, SetLandTables
+from .. import groupby, size_fit
+from ..actions import ApplyTableToChildren, SetLandTable, SetLandTables, SetSaleFlags
 from ..allocation import amenity_allocation
 from ..data.config import (
+    BUILDING,
     CONTINUOUS,
     DEPRECIATED_COST,
+    FIELD_CATEGORIES,
     NEIGHBORHOOD,
+    OTHER,
     REPLACEMENT_COST,
     ROLL_BUILDING,
     ROLL_LAND,
     unit_field,
 )
-from ..land_table import ADD, LOT, MULTIPLY, FlatRate, LandTable, components, excess_quantity
+from ..land_table import ADD, LOT, MULTIPLY, FlatRate, LandTable, MarginalRate, components, excess_quantity
 from ..metrics import (
     CHD_MIN_PARCELS,
     KNOWN_GOOD_WEIGHT,
@@ -47,6 +50,7 @@ from ..metrics import (
     PerUnitFit,
     RateSolution,
     compute,
+    describe_where,
     guess_addition,
     guess_multiplier,
     improved_land_ratios,
@@ -54,6 +58,7 @@ from ..metrics import (
     neighborhood_table,
     over_price_sales,
     per_unit_fit,
+    pooled_residual_signal,
     preview,
     ratio_by_neighborhood,
     ratio_studies,
@@ -73,6 +78,8 @@ from .server import Tool, ToolError
 
 READ_ONLY, FULL = "read_only", "full"
 DEFAULT_LIMIT, MAX_LIMIT = 50, 500
+MAX_SPATIAL_SALES = 5_000  # the clustering test compares every sale with every other
+WHERE_LISTED = 5  # sales at each end of a significant clustering, to say where it is
 MAX_ROWS_CHARS = 40_000  # the most a result's rows may take as JSON (about 10,000 tokens)
 
 INSTRUCTIONS = """\
@@ -81,7 +88,12 @@ appraisal. You are connected to the appraiser's live session: what you read is w
 
 How land is valued. Parcels are grouped into a tree of neighborhoods. A neighborhood may have a land \
 table: a unit of measure, a rate, and adjustments that apply to the parcels matching a filter.
-    land value = rate × units × (product of matching multipliers) + (sum of matching additions)
+    land value = base value × (product of matching multipliers) + (sum of matching additions)
+The base value is rate × units for a flat rate. A marginal rate table makes value fall off with size \
+without bands: the size axis is cut at breakpoints and each stretch has its own rate, applied only to the \
+units in it (rates [4, 1.5, 0.4] with breakpoints [10000, 40000]: the first 10,000 units at 4, the next \
+30,000 at 1.5, the rest at 0.4). Prefer one to a ladder of size adjustments. A region usually shares a \
+shape, with a level per neighborhood: in a batch, name the curve once and give each neighborhood a scale.
 An addition is a flat amount, or an amount per unit of a numeric field above an optional threshold.
 
 Scope. A neighborhood's parcels, sales and metrics are those DIRECTLY in it, not in its \
@@ -96,16 +108,27 @@ unreliable: say so rather than tuning to them.
 Ask first. The app knows the data only by its column names, so before working across many neighborhoods \
 settle the context with the appraiser instead of guessing: which places and property types are in scope, \
 and which neighborhoods are alike; what the sale price is (get_data_mappings names the column: ask whether \
-it is time-adjusted); which fields describe the land and not the building; and which land tables are the \
+it is time-adjusted); which fields describe the land and not the building (list_fields has each field's \
+category where the appraiser has set one, and unknown where they haven't); and which land tables are the \
 way they are on purpose (a rate of $0 can be deliberate).
 
 How to work. Start with get_session, then list_neighborhood_metrics to find where to look (it can be \
 limited to a subtree, a name, or the neighborhoods whose parcels match a filter, such as a city or tract \
 field), then get_neighborhood and get_metrics. To improve a land table, try candidates with \
-preview_land_table (nothing is changed) and compare before proposing anything. solve_rate, \
-rank_adjustment_candidates, suggest_adjustment_amount and check_adjustment_against_market help choose a \
-rate and adjustments. pooled_ratio_study, summarize_sales and summarize_parcels do the arithmetic across \
+preview_land_table (nothing is changed) and compare before proposing anything. fit_size_curve, solve_rate, \
+rank_adjustment_candidates and suggest_adjustment_amount help choose a \
+rate and adjustments; check_land_building_allocation asks a different question, whether a premium is \
+booked as land or as building. pooled_ratio_study, summarize_sales and summarize_parcels do the arithmetic across \
 neighborhoods, categories and sale periods, so you need not page through rows to add them up.
+
+A regional job, step by step. (1) Find the neighborhoods: list_neighborhood_metrics with within or \
+parcel_filter. Use the ids it returns; never work an id out from a name or a position. (2) See where they \
+stand against the previous roll: pooled_ratio_study. (3) Before treating neighborhoods alike, or borrowing \
+one's figures for another, check that they are alike: compare_neighborhoods. (4) Choose a structure (unit \
+and adjustments) and the rates, and say what each rate rests on: fit_size_curve gives the shape the sales \
+and the roll trace out over the whole set, and a level for each neighborhood; where a neighborhood has few \
+sales, lean on the wider area and say so. (5) preview_land_tables, and compare its pooled result with the roll's. (6) \
+set_land_tables, then read the neighborhoods its result lists: they are the flagged ones.
 
 Two markets. Vacant and improved sales often disagree, and neither is right by default: unbuilt land in a \
 built-up area can be the marginal land. Where a tool gives a figure for each, say which you relied on and \
@@ -114,8 +137,10 @@ why, or ask.
 Access. get_session reports your access level, which the appraiser sets in the app and can change at any \
 time. At read_only you cannot change the session: tell the appraiser what you would change and what the \
 preview shows, and they make the edit. At full you may apply a land table with set_land_table, or many in \
-one undoable step with set_land_tables. Preview first, change only what you were asked to, and give a \
-rationale: the appraiser sees it, and can undo any edit of yours with Ctrl+Z. You state every rate \
+one undoable step with set_land_tables, and disqualify sales (or clear a flag) with flag_sales. Preview \
+first, change only what you were asked to, and give a rationale: the appraiser sees it, and can undo any \
+edit of yours with Ctrl+Z. Sales are left out of the metrics by disqualifying them, not by filtering: there \
+is no date filter on the metrics, because the appraiser's window has none. You state every rate \
 yourself: a neighborhood with no sales, or unrepresentative ones, needs judgment and not a formula. An \
 edit is refused, and can be retried later, while the appraiser has a dialog open or has unapplied edits of \
 their own on that neighborhood.
@@ -149,6 +174,9 @@ class SessionWriter:
 
     def apply_table_to_children(self, neighborhood: int, origin: dict) -> int:
         return self.session.apply_table_to_children(neighborhood, origin)
+
+    def flag_sales(self, sales: np.ndarray, flag: int, origin: dict) -> bool:
+        return self.session.set_sale_flags(sales, flag, origin)
 
     def undo_table_edit(self, origin: dict):
         return self.session.undo()
@@ -244,10 +272,19 @@ ADJUSTMENT_SCHEMA = obj({
 }, ["condition", "kind", "amount"])
 TABLE_SCHEMA = described(obj({
     "unit": described(STR, "\"Lot\" (every parcel is 1 lot) or a mapped unit of measure (see get_session)"),
-    "rate": obj({"type": {"type": "string", "enum": ["flat"]}, "rate": described(NUM, "Dollars per unit")},
-                ["rate"]),
+    "rate": described(obj({
+        "type": {"type": "string", "enum": [FlatRate.type, MarginalRate.type]},
+        "rate": described(NUM, "flat: dollars per unit"),
+        "rates": described(arr(NUM), "marginal: dollars per unit on each stretch of size, one more than "
+                                     "breakpoints; the last applies beyond the last breakpoint"),
+        "breakpoints": described(arr(NUM), "marginal: the sizes at which the rate changes, ascending"),
+        "intercept": described(NUM, "marginal: dollars every parcel starts from, before any units (default 0)"),
+    }), "A flat rate, {\"type\": \"flat\", \"rate\": 2.5}, or a marginal rate table, {\"type\": \"marginal\", "
+        "\"rates\": [4, 1.5, 0.4], \"breakpoints\": [10000, 40000]}: the first 10,000 units at 4, the next 30,000 at "
+        "1.5, the rest at 0.4, so value rises with size without a jump. Not marginal with the Lot unit"),
     "adjustments": arr(ADJUSTMENT_SCHEMA),
-}, ["unit", "rate"]), "A land table: land value = rate × units × Π(matching multipliers) + Σ(matching additions)")
+}, ["unit", "rate"]), "A land table: land value = base value (from the rate) × Π(matching multipliers) + "
+                      "Σ(matching additions)")
 N_TABLE_SCHEMA = TABLE_SCHEMA | {"type": ["object", "null"]}
 
 
@@ -268,7 +305,15 @@ def brief(schema: dict, description: str) -> dict:
 TABLE_FORMAT = "In the land table format that preview_land_table's table spells out"
 FILTER_FORMAT = ("A filter in the land table grammar that query_parcels spells out: {\"terms\": [{\"field\", "
                  "\"op\", \"value\" or \"values\"}]}")
-A_FILTER = brief(FILTER_SCHEMA, FILTER_FORMAT)
+
+
+def a_filter(description: str) -> dict:
+    """A filter argument after the first: named as an object and described, its grammar left
+    to the one place that spells it out and to the validation errors, which say what is wrong."""
+    return {"type": "object", "description": description}
+
+
+A_FILTER = a_filter(FILTER_FORMAT)
 
 RATIO = obj({"n": INT, "median": N_NUM, "cod": N_NUM, "prd": N_NUM, "prb": N_NUM,
              "highlighted": described(arr(STR), "Statistics outside their IAAO range")},
@@ -297,17 +342,18 @@ SALE_ROW = obj({
     "land_ratio": described(N_NUM, "Land value ÷ market land value (the price for a vacant sale; price − "
                                    "depreciated cost for an improved one)"),
     "price_per_unit": described(obj(), "Vacant sales: price ÷ each mapped unit of measure"),
+    "roll_land_value": described(N_NUM, "The previous roll's land value of the parcel, when mapped"),
+    "fields": described(obj(), "The parcel fields asked for, by label"),
 }, ["sale_id", "key", "price", "type", "flag", "neighborhood"])
 
 
 # --- Registration ----------------------------------------------------------------------------
 
 
-EXPECTED_REVISION = described(INT, "The revision you last saw. If the session has changed since, the edit is "
-                                   "refused, so you never write over a change you haven't seen. Leave it out "
-                                   "when other workers are editing too: it counts every change in the session.")
-EDITED_SESSION = described(INT, "The \"session\" number from your latest results: the session you mean to edit. "
-                                "The edit is refused if the app now has a different one open.")
+EXPECTED_REVISION = described(INT, "Optional: the revision you last saw. Refused if the session has changed "
+                                   "since. Leave out when other workers are editing too")
+EDITED_SESSION = described(INT, "The \"session\" number from your latest results. Refused if another session is "
+                                "now open")
 STAMPS = {
     "session": described(INT, "Identifies the open session. If it differs from your earlier results, a different "
                               "session is open: what you learned before does not apply, so re-read"),
@@ -432,6 +478,20 @@ def _neighborhood(ctx: Context, value, what: str = "neighborhood") -> int:
     return index
 
 
+NAME_CHECK = described(STR, "Optional check: this neighborhood's name. Refused if the id is another's")
+
+
+def _check_name(ctx: Context, index: int, name) -> str | None:
+    """Why ``name`` is not neighborhood ``index``'s name; None when it is (or no name is given)."""
+    if name is None:
+        return None
+    actual = ctx.session.neighborhoods.neighborhoods[index].name
+    if isinstance(name, str) and name.strip().lower() == actual.strip().lower():
+        return None
+    return (f"neighborhood {index} is named \"{actual}\", not {name!r}. Look the id up with list_neighborhoods "
+            "(name_contains) instead of working it out")
+
+
 def _page(arguments: dict, default: int = DEFAULT_LIMIT) -> tuple[int, int]:
     limit = _integer(arguments.get("limit", default), "limit")
     offset = _integer(arguments.get("offset", 0), "offset")
@@ -479,6 +539,29 @@ def _all_field_options(dataset) -> list[tuple[str, str]]:
     """Every field a tool can read: units of measure, then the characteristics the detail view shows."""
     units = [(unit_field(name), name) for name in dataset.unit_names() if name != LOT]
     return units + [(key, label) for key, label, _ in dataset.detail_fields()]
+
+
+def _table_warnings(ctx: Context, table: LandTable | None) -> list[str]:
+    """What to think twice about in a table that is valid: an adjustment that rests on a field
+    categorised as describing the building, or nothing about the parcel. A warning and not a
+    refusal, because the appraiser knows their data better than a category does."""
+    dataset = ctx.session.dataset
+    warnings = []
+    for position, adjustment in enumerate(table.adjustments if table is not None else (), 1):
+        fields = [*adjustment.condition.fields, *([adjustment.per] if adjustment.per else [])]
+        for key in dict.fromkeys(fields):
+            category = dataset.field_category(key)
+            if category in (BUILDING, OTHER):
+                what = "describing the building" if category == BUILDING else "not a parcel attribute"
+                name = f" ({adjustment.name})" if adjustment.name else ""
+                warnings.append(f"Adjustment {position}{name} uses {dataset.field_label(key)}, which is categorised "
+                                f"as {what}. A land table adjusts for the land: check with the appraiser that "
+                                "this is meant.")
+    return warnings
+
+
+WARNINGS = described(arr(STR), "Things to check in a table that is valid, such as an adjustment on a field "
+                               "categorised as describing the building. Raise them with the appraiser")
 
 
 def _candidate_table(ctx: Context, arguments: dict, index: int, name: str = "table"):
@@ -541,7 +624,11 @@ def get_session(ctx: Context, arguments: dict) -> dict:
           "fields": arr(obj({
               "key": STR, "label": STR,
               "kind": described(STR, "continuous (compare with >, <, …), categorical or boolean (use \"in\")"),
-              "per_unit": described(BOOL, "Can be the \"per\" of a per-unit addition")}, ["key", "label", "kind"])),
+              "per_unit": described(BOOL, "Can be the \"per\" of a per-unit addition"),
+              "category": described({"type": "string", "enum": list(FIELD_CATEGORIES)},
+                                    "What it describes. building and other fields are not reasons to adjust "
+                                    "land; unknown means nobody has said, so ask before leaning on it")},
+              ["key", "label", "kind"])),
           "units": described(arr(obj({"name": STR, "key": N_STR}, ["name"])),
                              "Units of measure. name is what a land table's \"unit\" takes; key is the field key "
                              "for \"per\", query_parcels and describe_field (null for Lot)"),
@@ -550,8 +637,8 @@ def list_fields(ctx: Context, arguments: dict) -> dict:
     dataset = ctx.session.dataset
     numeric = {key for key, _ in dataset.numeric_fields()}
     return {
-        "fields": [{"key": key, "label": label, "kind": kind, "per_unit": key in numeric}
-                   for key, label, kind in dataset.filter_fields()],
+        "fields": [{"key": key, "label": label, "kind": kind, "per_unit": key in numeric,
+                    "category": dataset.field_category(key)} for key, label, kind in dataset.filter_fields()],
         "units": [{"name": name, "key": None if name == LOT else unit_field(name)} for name in dataset.unit_names()],
     }
 
@@ -685,6 +772,11 @@ def _tree_counts(ctx: Context) -> tuple[np.ndarray, np.ndarray]:
     return parcels, children
 
 
+def _not_flat(table: LandTable | None) -> dict:
+    """Why a row's rate is null although it has a table: nothing for a flat rate."""
+    return {} if table is None or isinstance(table.rate, FlatRate) else {"rate_model": table.rate.type}
+
+
 def _tree_row(ctx: Context, index: int, parcels: np.ndarray, children: np.ndarray) -> dict:
     model = ctx.session.neighborhoods
     n = model.neighborhoods[index]
@@ -693,24 +785,26 @@ def _tree_row(ctx: Context, index: int, parcels: np.ndarray, children: np.ndarra
             "parcels": int(parcels[index]), "children": int(children[index]),
             "unit": table.unit if table else None,
             "rate": getattr(table.rate, "rate", None) if table else None,
-            "adjustments": len(table.adjustments) if table else 0}
+            "adjustments": len(table.adjustments) if table else 0} | _not_flat(table)
 
 
 MATCHING = described(INT, "With parcel_filter: how many of its parcels match")
 TREE_ROW = obj({"id": INT, "name": STR, "path": described(STR, "Names from the root down"), "parent": N_INT,
                 "parcels": described(INT, "Directly in it"), "children": INT,
                 "unit": described(N_STR, "The land table's unit; null without a land table"),
-                "rate": N_NUM, "adjustments": INT, "matching_parcels": MATCHING}, ["id", "name", "path", "parcels"])
+                "rate": described(N_NUM, "Its flat rate; null without a table or with a marginal rate table"),
+                "rate_model": described(STR, "Present, as \"marginal\", when the table has a marginal rate "
+                                             "table (see get_neighborhood for it)"),
+                "adjustments": INT, "matching_parcels": MATCHING}, ["id", "name", "path", "parcels"])
 
 
 NEIGHBORHOOD_FILTERS = {
-    "within": described(INT, "Only this neighborhood and everything under it"),
-    "name_contains": described(STR, "Only names containing this text (case-insensitive)"),
-    "has_table": described(BOOL, "true: only neighborhoods with a land table; false: only those without"),
-    "parcel_filter": brief(
-        FILTER_SCHEMA, "Only neighborhoods with parcels directly in them that match this filter. This is how to "
-                       "ask for a place: filter on whatever field says so in this county's data, such as a city "
-                       f"or tract. Each row then has matching_parcels. {FILTER_FORMAT}"),
+    "within": described(INT, "Only this neighborhood and those under it"),
+    "name_contains": described(STR, "Only names containing this text"),
+    "has_table": described(BOOL, "Only neighborhoods with (true) or without (false) a land table"),
+    "parcel_filter": a_filter("Only neighborhoods with parcels directly in them matching this: how to ask for a "
+                              "place, e.g. by a city or tract field. Rows then have matching_parcels. "
+                              + FILTER_FORMAT),
 }
 def _filter_neighborhoods(ctx: Context, arguments: dict) -> tuple[list[int], np.ndarray | None]:
     """(the live neighborhoods the NEIGHBORHOOD_FILTERS arguments keep, matching parcels per
@@ -833,22 +927,76 @@ def get_metrics(ctx: Context, arguments: dict) -> dict:
 AUTOCORRELATION = obj({"n": INT, "rho": N_NUM, "null_mean": N_NUM, "p_value": N_NUM, "significant": BOOL})
 
 
+A_SET = {
+    "neighborhoods": described(arr(INT), "In place of neighborhood: several neighborhoods taken together, each "
+                                         "under its own applied land table, with each one's level taken out"),
+    "include_children": described(BOOL, "With neighborhoods: also everything under each"),
+}
+
+
+def _one_or_several(ctx: Context, arguments: dict) -> tuple[int | None, list[int]]:
+    """(the one neighborhood, or None; the neighborhoods to work on) for a tool that takes
+    either ``neighborhood`` or ``neighborhoods``."""
+    if arguments.get("neighborhoods") is not None:
+        if arguments.get("neighborhood") is not None:
+            raise ToolError("Give neighborhood or neighborhoods, not both.")
+        return None, _neighborhood_set(ctx, {name: arguments.get(name) for name in A_SET})
+    if arguments.get("neighborhood") is None:
+        raise ToolError("Give neighborhood (one id) or neighborhoods (a list of ids).")
+    index = _neighborhood(ctx, arguments["neighborhood"])
+    return index, [index]
+
+
 @tool("get_spatial_clustering",
-      "Do over- and under-assessed vacant sales cluster in one part of a neighborhood? Residual spatial "
-      "autocorrelation of its sale ratios, with a permutation p-value. rho under ~0.1 is negligible, 0.1–0.3 worth "
-      "a look, over ~0.3 strong; ignore rho when not significant. Clustering suggests a missing location "
-      "adjustment or a neighborhood that should be split. If rho drops sharply in time_controlled, suspect sale "
-      "timing instead. Needs 3+ vacant sales with a land value; little power under ~30. Can take a moment.",
-      arguments={"neighborhood": HOOD}, required=["neighborhood"],
-      result={"scope": HOOD_REF, "defined": BOOL, "sales": INT, "neighbors_per_sale": INT,
+      "Do over- and under-assessed vacant sales cluster in one part of a neighborhood, or of a region? Residual "
+      "spatial autocorrelation of the sale ratios, with a permutation p-value. rho under ~0.1 is negligible, "
+      "0.1–0.3 worth a look, over ~0.3 strong; ignore rho when not significant. Read rho against null_mean, not "
+      "against zero: with few sales a sale's neighbors are most of the other sales, whose residuals lean the "
+      "opposite way to its own, so with no clustering at all rho sits below zero. Clustering suggests a missing "
+      "location adjustment or a neighborhood that should be split. If rho drops sharply in time_controlled, "
+      "suspect sale timing instead. With neighborhoods, each one's level is taken out first, so neighborhoods "
+      "at different levels don't count: what is left is a pattern in space their boundaries and tables don't "
+      "explain. When clustering is significant, where lists the sales whose surroundings run highest and "
+      "lowest, with their parcels, to say which part of the map to look at. Needs 3+ vacant sales with a land "
+      "value; little power under ~30. Can take a moment.",
+      arguments={"neighborhood": HOOD, **A_SET},
+      result={"scope": described(N_HOOD_REF, "null for a set of neighborhoods"),
+              "neighborhoods": described(INT, "How many were tested together"),
+              "defined": BOOL, "sales": INT, "neighbors_per_sale": INT,
               "all_pairs": AUTOCORRELATION,
               "time_controlled": described(AUTOCORRELATION, "Neighbors sold within window_days of a sale excluded"),
               "window_days": INT, "significance": NUM,
-              "highlighted": described(BOOL, "Clustering is significant, as the UI highlights it")})
+              "highlighted": described(BOOL, "Clustering is significant, as the UI highlights it"),
+              "where": described(arr(obj({
+                  "sale_id": INT, "key": STR, "neighborhood": HOOD_REF,
+                  "ratio": described(NUM, "This sale's ratio against its neighborhood's median (1 = at the median)"),
+                  "nearby_ratio": described(NUM, "The same for the sales around it, averaged: above 1 means its "
+                                                 "surroundings are over-valued against the neighborhood")})),
+                  f"Only when highlighted: the {WHERE_LISTED} sales whose surroundings run highest, then the "
+                  f"{WHERE_LISTED} lowest")})
 def get_spatial_clustering(ctx: Context, arguments: dict) -> dict:
-    index = _neighborhood(ctx, arguments["neighborhood"])
-    test = residual_autocorrelation(ctx.session, _members(ctx, index))
-    return {"scope": _ref(ctx, index)} | serialize.spatial(test)
+    session, model = ctx.session, ctx.session.neighborhoods
+    index, indices = _one_or_several(ctx, arguments)
+    mask = np.isin(model.assignment, indices)
+    if index is None and session.dataset.sales is not None:
+        vacant = len(sales_in_scope(session.sale_flags, session.dataset.sales, mask).vacant_sales)
+        if vacant > MAX_SPATIAL_SALES:
+            raise ToolError(f"These neighborhoods have {vacant:,} vacant sales, and the test compares every sale "
+                            f"with every other: it takes at most {MAX_SPATIAL_SALES:,}. Name fewer neighborhoods.")
+    test = residual_autocorrelation(session, mask, by_neighborhood=index is None)
+    result = {"scope": _ref(ctx, index), "neighborhoods": len(indices)} | serialize.spatial(test)
+    where = []
+    if result["highlighted"]:
+        ranked = [i for i in np.argsort(-test.lag) if np.isfinite(test.lag[i])]
+        ends = ranked[:WHERE_LISTED] + [i for i in ranked[::-1][:WHERE_LISTED] if i not in ranked[:WHERE_LISTED]]
+        parcel = session.dataset.sales["parcel"].to_numpy()
+        for i in ends:
+            sold = int(parcel[test.sale[i]])
+            where.append({"sale_id": int(test.sale[i]), "key": str(session.layer.keys[sold]),
+                          "neighborhood": _ref(ctx, int(model.assignment[sold])),
+                          "ratio": round(float(np.exp(test.residual[i])), 4),
+                          "nearby_ratio": round(float(np.exp(test.lag[i])), 4)})
+    return result | {"where": where}
 
 
 def _roll(r, name: str) -> float | None:
@@ -881,7 +1029,9 @@ HEADLINE = {
 }
 N_HEADLINE = obj(HEADLINE, nullable=True)
 METRICS_ROW = obj({
-    "id": INT, "name": STR, "parcels": INT, "unit": N_STR, "rate": N_NUM, "adjustments": INT,
+    "id": INT, "name": STR, "parcels": INT, "unit": N_STR, "rate": N_NUM,
+    "rate_model": described(STR, "Present, as \"marginal\", when the table has a marginal rate table"),
+    "adjustments": INT,
     "vacant_sales": described(INT, "Usable vacant sales, with or without a land value"),
     **HEADLINE, "chd": N_NUM,
     "over_price": described(INT, "Usable sales whose land value exceeds the sale price"),
@@ -929,6 +1079,7 @@ def list_neighborhood_metrics(ctx: Context, arguments: dict) -> dict:
     for r in rows[offset:offset + limit]:
         row = {"id": r.index, "name": r.name, "parcels": r.n_parcels, "unit": r.unit, "rate": r.rate,
                "adjustments": r.n_adjustments, "vacant_sales": r.n_vacant} | serialize.headline(r.ratio)
+        row |= _not_flat(ctx.session.neighborhoods.neighborhoods[r.index].table)
         if in_target("chd", r.chd) is False:
             row["flags"] = [*row["flags"], "chd"]
         if r.chd is not None and r.chd_n < CHD_MIN_PARCELS:
@@ -1184,6 +1335,12 @@ def list_compare_attributes(ctx: Context, arguments: dict) -> dict:
           "population": described({"type": "string", "enum": list(cmp.POPULATIONS)},
                                   "parcels (default), sales (usable sales; a parcel attribute is read off the "
                                   "sale's parcel), or both side by side"),
+          "vacant_only": described(BOOL, "Count only vacant sales where sales are counted (default false: all "
+                                         "usable sales)"),
+          "pairs": described({"type": "string", "enum": ["all", "within_group"]},
+                             "Which pairs to give an effect size for. within_group (the default when comparing "
+                             "sales with parcels): each group's sales against its own parcels only. all: every "
+                             "pair"),
           "histogram": described(BOOL, "Numeric attributes: also return shared histogram bins (default false)"),
           "log": described(BOOL, "Histogram on a log scale")},
       required=["attribute", "groups"],
@@ -1225,7 +1382,16 @@ def compare_neighborhoods(ctx: Context, arguments: dict) -> dict:
             raise ToolError("The root neighborhood has no parent, so there is no \"rest_of_parent\" for it.")
         selections.append(selection)
 
-    result = cmp.compare(session, attribute, selections, population, bool(arguments.get("log")))
+    vacant_only = bool(arguments.get("vacant_only"))
+    if vacant_only and population == cmp.PARCELS:
+        raise ToolError(f"vacant_only applies to sales: use population \"{cmp.SALES}\" or \"{cmp.BOTH}\".")
+    pairs = _choice(arguments, "pairs", ("all", "within_group"), "within_group" if population == cmp.BOTH else "all")
+    if pairs == "within_group" and population != cmp.BOTH:
+        raise ToolError(f"pairs \"within_group\" compares a group's sales with its parcels: it needs population "
+                        f"\"{cmp.BOTH}\".")
+    result = cmp.compare(session, attribute, selections, population, bool(arguments.get("log")), vacant_only)
+    if pairs == "within_group":
+        result.effects = [e for e in result.effects if result.groups[e.a].key == result.groups[e.b].key]
     labels = [g.label for g in result.groups]
     measure = "cramers_v" if attribute.categorical else "cliffs_delta"
     histogram = None
@@ -1252,6 +1418,9 @@ def compare_neighborhoods(ctx: Context, arguments: dict) -> dict:
 
 # --- Split check -----------------------------------------------------------------------------
 
+IMPLAUSIBLE_RATIO = 10.0  # a group whose roll building value is this many times its cost (or its inverse)
+
+
 VARIANCE = described(obj({"parcels": INT, "groups": INT, "eta2": NUM, "omega2": NUM, "icc": NUM, "effect": STR},
                          nullable=True), "How much of the variation neighborhood explains; effect is small, "
                                          "moderate or large by omega2 (0.06 / 0.14)")
@@ -1268,15 +1437,17 @@ def _variance(v) -> dict | None:
       "The land/building split check on the current roll: has location value been booked as building instead of "
       "land? It measures how much of the variation in (roll building value ÷ depreciated cost) neighborhood "
       "explains (a building's cost shouldn't depend on location), and compares that with land value per unit "
-      "(leakage). Needs roll building value and depreciated cost mapped, and only means something if that cost "
-      "is location-free. groups lists neighborhoods by building-to-cost ratio, highest first: where land is most "
+      "(leakage). The filters choose which groups are listed (with group_by session), each with its rank in the "
+      "county; the statistics are always county-wide. Needs roll building value and depreciated cost mapped, "
+      "and only means something if that cost is location-free. groups lists neighborhoods by building-to-cost "
+      "ratio, highest first: where land is most "
       "likely under-booked.",
       arguments={
           "group_by": described({"type": "string", "enum": [IMPORTED, "session"]},
                                 "imported: the roll's own neighborhood codes (default when mapped). session: the "
                                 "neighborhoods drawn in this session"),
           "unit": described(STR, "Unit of measure for land per unit (default: the first mapped unit, else Lot)"),
-          **page_arguments()},
+          **NEIGHBORHOOD_FILTERS, **page_arguments()},
       result={
           "problem": described(N_STR, "Why nothing could be measured"),
           "group_by": STR, "unit": STR, "improved_parcels": INT, "excluded_groups": INT, "excluded_parcels": INT,
@@ -1285,8 +1456,15 @@ def _variance(v) -> dict | None:
           "building_highlighted": described(BOOL, "More than a small effect: location value is likely in buildings"),
           "leakage": described(N_NUM, "Building omega2 ÷ roll land omega2"),
           "leakage_highlighted": BOOL,
-          "groups_total": INT, "offset": INT,
-          "groups": arr(obj({"name": STR, "improved_parcels": INT, "building_to_cost": NUM,
+          "groups_in_county": described(INT, "Groups measured; the statistics above are over all of them"),
+          "groups_total": described(INT, "Groups after the filters"), "offset": INT,
+          "groups": arr(obj({"name": STR, "neighborhood": described(N_INT, "Its id, when group_by is session"),
+                             "rank": described(INT, "Its place in the county, 1 = highest building-to-cost"),
+                             "improved_parcels": INT, "building_to_cost": NUM,
+                             "suspect": described(BOOL, f"Building value at {IMPLAUSIBLE_RATIO:g} times cost or "
+                                                        f"more, or a {IMPLAUSIBLE_RATIO:g}th or less: more likely "
+                                                        "a data problem than a market finding. Check before "
+                                                        "drawing conclusions from it"),
                              "roll_land_per_unit": N_NUM, "session_land_per_unit": N_NUM})),
       }, rows="groups")
 def split_check(ctx: Context, arguments: dict) -> dict:
@@ -1303,6 +1481,19 @@ def split_check(ctx: Context, arguments: dict) -> dict:
         raise ToolError(f"unit must be one of: {', '.join(names)}")
     ids, group_names = parcel_groups(session, IMPORTED if group_by == IMPORTED else APP)
     r = run_split_check(dataset, session.land_values, ids, group_names, unit)
+    rank = {id(g): position for position, g in enumerate(r.groups, 1)}
+    listed = r.groups
+    filtering = [name for name in NEIGHBORHOOD_FILTERS if arguments.get(name) is not None]
+    if filtering and group_by == IMPORTED:
+        if filtering != ["name_contains"]:
+            raise ToolError("within, has_table and parcel_filter choose among the session's neighborhoods: use "
+                            "group_by \"session\" with them. The imported codes can be filtered with "
+                            "name_contains.")
+        text = str(arguments["name_contains"]).lower()
+        listed = [g for g in listed if text in g.name.lower()]
+    elif filtering:
+        kept = set(_filter_neighborhoods(ctx, arguments)[0])
+        listed = [g for g in listed if g.key in kept]
     return {
         "problem": r.problem, "group_by": group_by, "unit": r.unit, "improved_parcels": r.n_improved,
         "excluded_groups": r.excluded_groups, "excluded_parcels": r.excluded_parcels,
@@ -1310,10 +1501,12 @@ def split_check(ctx: Context, arguments: dict) -> dict:
         "building": _variance(r.building), "roll_land": _variance(r.roll_land), "session_land": _variance(r.app_land),
         "building_highlighted": r.building is not None and r.building.omega2 >= MEDIUM,
         "leakage": r.leakage, "leakage_highlighted": r.leakage is not None and r.leakage >= LEAKAGE_FLAG,
-        "groups_total": len(r.groups), "offset": offset,
-        "groups": [{"name": g.name, "improved_parcels": g.n, "building_to_cost": g.building_ratio,
+        "groups_in_county": len(r.groups), "groups_total": len(listed), "offset": offset,
+        "groups": [{"name": g.name, "neighborhood": g.key if group_by != IMPORTED else None, "rank": rank[id(g)],
+                    "improved_parcels": g.n, "building_to_cost": g.building_ratio,
+                    "suspect": not 1 / IMPLAUSIBLE_RATIO < g.building_ratio < IMPLAUSIBLE_RATIO,
                     "roll_land_per_unit": g.roll_land_per_unit, "session_land_per_unit": g.app_land_per_unit}
-                   for g in r.groups[offset:offset + limit]],
+                   for g in listed[offset:offset + limit]],
     }
 
 
@@ -1525,9 +1718,22 @@ def _date_window(ctx: Context, arguments: dict) -> np.ndarray | None:
     return keep.astype(bool)
 
 
-def _sale_rows(ctx: Context, sale_ids: np.ndarray, columns: dict | None = None) -> list[dict]:
+def _extra_fields(ctx: Context, wanted) -> list[tuple[str, np.ndarray]]:
+    """(label, value per parcel) for the fields a row tool was asked to add."""
+    dataset = ctx.session.dataset
+    wanted = wanted or []
+    if not isinstance(wanted, list) or len(wanted) > MAX_FIELDS:
+        raise ToolError(f"fields must be a list of at most {MAX_FIELDS} fields")
+    options = _all_field_options(dataset)
+    keys = [_field(ctx, f, options) for f in wanted]
+    return [(dataset.field_label(key), dataset.characteristic(key)) for key in keys]
+
+
+def _sale_rows(ctx: Context, sale_ids: np.ndarray, columns: dict | None = None,
+               extra: list[tuple[str, np.ndarray]] | None = None) -> list[dict]:
     session, dataset = ctx.session, ctx.session.dataset
     c = columns or _sale_columns(ctx)
+    roll = roll_land_values(dataset)
     units = {name: dataset.unit_values(name) for name in dataset.unit_names() if name != LOT}
     rows = []
     for s in sale_ids:
@@ -1546,36 +1752,19 @@ def _sale_rows(ctx: Context, sale_ids: np.ndarray, columns: dict | None = None) 
             "land_value": c["land"][s], "ratio": c["ratio"][s], "land_ratio": c["land_ratio"][s],
             "price_per_unit": per_unit,
         })
+        if roll is not None:
+            rows[-1]["roll_land_value"] = roll[parcel]
+        if extra:
+            rows[-1]["fields"] = {label: values[parcel] for label, values in extra}
     return rows
 
 
-@tool("query_sales",
-      "Sales rows (the app's sales pane): price, date, type, flag, land value and ratios, price per unit. Filter by "
-      "neighborhood, type, flag, parcel, date range, or to the usable sales whose land value exceeds the sale "
-      "price; sort by date to see how ratios run over time (summarize_sales does that by period in one call). "
-      "Disqualified sales are listed but are left out of every metric.",
-      arguments={
-          "neighborhood": HOOD,
-          "include_children": described(BOOL, "Also sales in its sub-neighborhoods (default false, matching the "
-                                              "neighborhood's metrics)"),
-          "type": {"type": "string", "enum": ["all", "vacant", "improved"]},
-          "flag": {"type": "string", "enum": ["any", *FLAG_NAMES.values()]},
-          "over_price": described(BOOL, "Only usable sales whose land value exceeds the sale price"),
-          "parcel": described(STR, "Only sales of this parcel key"),
-          **DATE_ARGUMENTS,
-          "sort_by": described({"type": "string", "enum": list(SALE_SORTS)}, "Default sale_id; missing values last"),
-          "descending": BOOL,
-          **page_arguments()},
-      result={"total": INT, "offset": INT, "sales": arr(SALE_ROW)}, rows="sales")
-def query_sales(ctx: Context, arguments: dict) -> dict:
+def _select_sales(ctx: Context, arguments: dict, c: dict, flag_argument: str = "flag") -> np.ndarray:
+    """Mask of the sales that the selection arguments keep: neighborhood, parcel, filter, type,
+    current flag, over_price and date range. Shared by query_sales and flag_sales."""
     session, dataset = ctx.session, ctx.session.dataset
-    limit, offset = _page(arguments)
     kind = _choice(arguments, "type", ("all", "vacant", "improved"), "all")
-    flag = _choice(arguments, "flag", ("any", *FLAG_NAMES.values()), "any")
-    sort_by = _choice(arguments, "sort_by", SALE_SORTS, "sale_id")
-    if dataset.sales is None:
-        return {"total": 0, "offset": offset, "sales": []}
-    c = _sale_columns(ctx)
+    flag = _choice(arguments, flag_argument, ("any", *FLAG_NAMES.values()), "any")
     scope = np.ones(session.layer.n_parcels, dtype=bool)
     if arguments.get("neighborhood") is not None:
         scope = _members(ctx, _neighborhood(ctx, arguments["neighborhood"]), bool(arguments.get("include_children")))
@@ -1583,6 +1772,11 @@ def query_sales(ctx: Context, arguments: dict) -> dict:
         only = np.zeros(session.layer.n_parcels, dtype=bool)
         only[_parcel_index(ctx, arguments["parcel"])] = True
         scope = scope & only
+    if arguments.get("filter") is not None:
+        chosen = validate.parcel_filter(dataset, arguments["filter"])
+        inside = np.flatnonzero(scope)
+        scope = np.zeros_like(scope)
+        scope[inside[chosen.mask(inside, dataset.characteristic)]] = True
     keep = scope[c["parcel"]]
     if kind != "all":
         keep &= c["known"] & (c["vacant"] == (kind == "vacant"))
@@ -1595,7 +1789,41 @@ def query_sales(ctx: Context, arguments: dict) -> dict:
     window = _date_window(ctx, arguments)
     if window is not None:
         keep &= window
-    chosen = np.flatnonzero(keep)
+    return keep
+
+
+@tool("query_sales",
+      "Sales rows (the app's sales pane): price, date, type, flag, land value and ratios, price per unit, the "
+      "roll's land value, and any fields of the sold parcel you ask for. Filter by neighborhood, a parcel filter "
+      "(the sales of a place), type, flag, parcel, date range, or to the usable sales whose land value exceeds "
+      "the sale price; sort by date to see how ratios run over time (summarize_sales does that by period in one "
+      "call). sale_id is what flag_sales takes. "
+      "Disqualified sales are listed but are left out of every metric.",
+      arguments={
+          "neighborhood": HOOD,
+          "include_children": described(BOOL, "Also sales in its sub-neighborhoods (default false, matching the "
+                                              "neighborhood's metrics)"),
+          "type": {"type": "string", "enum": ["all", "vacant", "improved"]},
+          "flag": {"type": "string", "enum": ["any", *FLAG_NAMES.values()]},
+          "over_price": described(BOOL, "Only usable sales whose land value exceeds the sale price"),
+          "parcel": described(STR, "Only sales of this parcel key"),
+          "filter": a_filter(f"Only sales of parcels matching this. {FILTER_FORMAT}"),
+          **DATE_ARGUMENTS,
+          "fields": described(arr(STR), f"Fields of the sold parcel to add to each row, by key or label (at most "
+                                        f"{MAX_FIELDS})"),
+          "sort_by": described({"type": "string", "enum": list(SALE_SORTS)}, "Default sale_id; missing values last"),
+          "descending": BOOL,
+          **page_arguments()},
+      result={"total": INT, "offset": INT, "sales": arr(SALE_ROW)}, rows="sales")
+def query_sales(ctx: Context, arguments: dict) -> dict:
+    dataset = ctx.session.dataset
+    limit, offset = _page(arguments)
+    sort_by = _choice(arguments, "sort_by", SALE_SORTS, "sale_id")
+    extra = _extra_fields(ctx, arguments.get("fields"))
+    if dataset.sales is None:
+        return {"total": 0, "offset": offset, "sales": []}
+    c = _sale_columns(ctx)
+    chosen = np.flatnonzero(_select_sales(ctx, arguments, c))
     if sort_by != "sale_id":
         values = c[sort_by][chosen]
         missing = np.array([v is None for v in values]) if values.dtype == object else ~np.isfinite(values)
@@ -1605,7 +1833,8 @@ def query_sales(ctx: Context, arguments: dict) -> dict:
         chosen = np.concatenate([chosen[~missing][order], chosen[missing]])
     elif arguments.get("descending"):
         chosen = chosen[::-1]
-    return {"total": len(chosen), "offset": offset, "sales": _sale_rows(ctx, chosen[offset:offset + limit], c)}
+    return {"total": len(chosen), "offset": offset,
+            "sales": _sale_rows(ctx, chosen[offset:offset + limit], c, extra)}
 
 
 SALE_GROUPS = (*groupby.PERIODS, "type")
@@ -1631,8 +1860,9 @@ SALE_GROUPS = (*groupby.PERIODS, "type")
               "total": described(INT, "Groups"), "offset": INT,
               "groups": arr(obj({"group": STR, "neighborhood": N_HOOD_REF, "sales": INT,
                                  "vacant": obj(HEADLINE), "improved": IMPROVED,
-                                 "previous_roll_median": described(N_NUM, "The roll's median ratio on the group's "
-                                                                          "vacant sales; null when not mapped"),
+                                 "previous_roll": described(N_HEADLINE, "The previous roll's ratio study on the "
+                                                                        "group's vacant sales; null when not "
+                                                                        "mapped"),
                                  "median_price": N_NUM}, ["group", "sales", "vacant", "improved"]))},
       rows="groups")
 def summarize_sales(ctx: Context, arguments: dict) -> dict:
@@ -1682,13 +1912,13 @@ def summarize_sales(ctx: Context, arguments: dict) -> dict:
             v_roll = roll[parcel[v_all]]
             with np.errstate(invalid="ignore"):
                 priced = v_roll > 0
-            previous = ratio_study(v_roll[priced], price[v_all][priced]).median
+            previous = serialize.headline(ratio_study(v_roll[priced], price[v_all][priced]))
         roll_medians.append(previous)
     order = _order_groups(arguments, groups, [s.median for s in studies])
     rows = []
     for g in order[offset:offset + limit]:
         row = {"group": groups.labels[g], "sales": len(members[g]), "vacant": serialize.headline(studies[g]),
-               "improved": improved[g], "previous_roll_median": serialize.rounded(roll_medians[g], 4),
+               "improved": improved[g], "previous_roll": roll_medians[g],
                "median_price": serialize.rounded(np.median(price[members[g]]), 2) if len(members[g]) else None}
         if hoods is not None:
             row["neighborhood"] = hoods[g]
@@ -1721,12 +1951,13 @@ PREVIEW_METRICS = obj({name: schema for name, schema in METRICS["properties"].it
           "applied_land_values": VALUE_SUMMARY | {"type": ["object", "null"]},
           "metrics": described(PREVIEW_METRICS, "Under the candidate"),
           "applied_metrics": described(PREVIEW_METRICS, "Under the applied table"),
+          "warnings": WARNINGS,
       })
 def preview_land_table(ctx: Context, arguments: dict) -> dict:
     session, model = ctx.session, ctx.session.neighborhoods
     index = _neighborhood(ctx, arguments["neighborhood"])
     blank = dict.fromkeys(("same_as_applied", "table", "land_values", "applied_land_values", "metrics",
-                           "applied_metrics"))
+                           "applied_metrics")) | {"warnings": []}
     try:
         table = validate.land_table(session.dataset, arguments["table"])
     except validate.TableError as exc:
@@ -1742,6 +1973,7 @@ def preview_land_table(ctx: Context, arguments: dict) -> dict:
         "applied_land_values": serialize.value_summary(session.land_values[candidate.parcels]),
         "metrics": serialize.metrics(candidate.metrics, table.unit if table else None, evidence=False),
         "applied_metrics": serialize.metrics(current, applied.unit if applied else None, evidence=False),
+        "warnings": _table_warnings(ctx, table),
     }
 
 
@@ -1752,8 +1984,10 @@ TEMPLATE_SCHEMA = described(obj({
 }, ["unit"]), "A land table whose rate may be left out")
 TEMPLATE_FORMAT = "A land table whose rate may be left out, in the format preview_land_tables' tables spell out"
 SOLVED = obj({
-    "rate": described(N_NUM, "The rate that puts this market's median ratio on the target; null when none does "
-                             "(see problem)"),
+    "rate": described(N_NUM, "Flat rate: the rate that puts this market's median ratio on the target; null when "
+                             "none does (see problem)"),
+    "scale": described(N_NUM, "Marginal rate table: the factor on the curve that does the same (send it as an "
+                              "edit's scale)"),
     "sales": described(INT, "Sales it was solved on"),
     "few_sales": described(BOOL, f"Fewer than {MIN_SALES} sales: too few to rely on"),
     "problem": N_STR,
@@ -1769,14 +2003,18 @@ SOLVED = obj({
       "cost)). Each answer shows both markets at that rate. These are evidence, not an instruction: with few "
       "sales, or sales that don't represent the neighborhood, neither may be right, and which market to follow "
       "is a judgment to make with the appraiser. You state the rate you apply. table is the unit and adjustments "
-      "to solve for (any rate in it is ignored); the default is the applied table.",
+      "to solve for; the default is the applied table. A flat rate in it is ignored and the rate solved. A "
+      "marginal rate table in it keeps its shape, and what is solved is its level: the scale to multiply every "
+      "rate and the intercept by.",
       arguments={"neighborhood": HOOD,
                  "table": brief(TEMPLATE_SCHEMA, "The unit and adjustments to solve the rate for (default: the "
                                                  f"applied table's). {TEMPLATE_FORMAT}"),
                  "target": described(NUM, "The median ratio to aim for (default 1.0)")},
       required=["neighborhood"],
       result={"scope": HOOD_REF, "unit": STR, "adjustments": INT, "target": NUM,
-              "current_rate": described(N_NUM, "The applied table's rate, when it has the same unit"),
+              "solves": described({"type": "string", "enum": ["rate", "scale"]},
+                                  "rate for a flat rate; scale for a marginal rate table"),
+              "current_rate": described(N_NUM, "The applied table's flat rate, when it has the same unit"),
               "vacant": SOLVED, "improved": SOLVED, "notes": arr(STR)})
 def solve_rate(ctx: Context, arguments: dict) -> dict:
     session, model = ctx.session, ctx.session.neighborhoods
@@ -1792,32 +2030,125 @@ def solve_rate(ctx: Context, arguments: dict) -> dict:
     mask = model.assignment == index
     parcels = np.flatnonzero(mask)
 
+    marginal = isinstance(table.rate, MarginalRate)
+
     def market(solution: RateSolution) -> dict:
         at_rate = None
         if solution.rate is not None:
-            candidate = LandTable(table.unit, FlatRate(solution.rate), table.adjustments)
+            rate = table.rate.scaled(solution.rate) if marginal else FlatRate(solution.rate)
+            candidate = LandTable(table.unit, rate, table.adjustments)
             land = session.land_values.copy()
             land[parcels] = session.values_for(index, candidate)[1]
             at_rate = {"vacant": serialize.headline(ratio_studies(session, mask, land)[0]),
                        "improved": _improved(improved_land_ratios(session, mask, land))}
-        return {"rate": solution.rate, "sales": solution.n, "few_sales": solution.n < MIN_SALES,
-                "problem": solution.problem, "at_this_rate": at_rate}
+        return {"rate": None if marginal else solution.rate, "scale": solution.rate if marginal else None,
+                "sales": solution.n, "few_sales": solution.n < MIN_SALES, "problem": solution.problem,
+                "at_this_rate": at_rate}
 
     on_vacant, on_improved = run_solve_rate(session, index, table, float(target))
     notes = []
     for name, solution in (("vacant", on_vacant), ("improved", on_improved)):
         if solution.rate is not None and solution.n < MIN_SALES:
-            notes.append(f"Only {solution.n} {name} sale{'s' if solution.n != 1 else ''}: too few to rely on.")
+            notes.append(f"Only {solution.n} {name} sale{'s' if solution.n != 1 else ''}: this rate is not "
+                         "supported by them alone. Look at the level of the wider area (pooled_ratio_study or "
+                         "solve_rate on similar neighborhoods, list_neighborhood_metrics for their rates) and "
+                         "say what the rate you choose rests on.")
     if on_vacant.rate and on_improved.rate:
         low, high = sorted((on_vacant.rate, on_improved.rate))
         if high > 1.25 * low:
-            notes.append(f"The two markets disagree: {on_vacant.rate:,.4g} per unit on vacant sales, "
+            what = "times the curve" if marginal else "per unit"
+            notes.append(f"The two markets disagree: {on_vacant.rate:,.4g} {what} on vacant sales, "
                          f"{on_improved.rate:,.4g} on improved sales. Which represents this neighborhood is a "
                          "judgment for the appraiser; don't average them without a reason.")
     return {"scope": _ref(ctx, index), "unit": table.unit, "adjustments": len(table.adjustments),
-            "target": float(target),
+            "target": float(target), "solves": "scale" if marginal else "rate",
             "current_rate": getattr(applied.rate, "rate", None) if applied and applied.unit == table.unit else None,
             "vacant": market(on_vacant), "improved": market(on_improved), "notes": notes}
+
+
+FIT = obj({
+    "problem": described(N_STR, "Why there is no fit"),
+    "points": described(INT, "Sales (or, for the roll, parcels) the fit rests on"),
+    "left_out": described(INT, "Points trimmed as outliers"),
+    "rate": described(N_OBJ, "The fitted marginal rate table, ready to be a land table's rate"),
+    "cod": described(N_NUM, "How tightly the points follow the curve: the COD of curve ÷ evidence"),
+    "flat_rate": described(N_NUM, "The one rate fitted to the same points"),
+    "flat_cod": described(N_NUM, "The same COD under that one rate. Near cod: a curve buys nothing here"),
+    "levels_total": INT,
+    "levels": described(arr(obj({"id": INT, "points": INT, "scale": NUM})),
+                        f"With several neighborhoods: each one's level against the shared curve, as the scale an "
+                        f"edit takes (the first {MAX_LISTED}, most points first)"),
+}, ["problem", "points"])
+
+
+@tool("fit_size_curve",
+      "The size curve the evidence traces out: a marginal rate table fitted to one neighborhood or to a set "
+      "sharing one shape, separately for each market (vacant sales, improved sales' price less depreciated "
+      "cost, and the previous roll's land values). Changes nothing. Each neighborhood's own adjustments are "
+      "taken out of its points first. Rates in a fitted curve never rise with size, breakpoints sit at round "
+      "sizes, and outliers are trimmed once. With several neighborhoods the result has a scale for each: its "
+      "median level against the shared curve, so a batch can name the curve once and give each edit its scale. "
+      "Those scales are plain medians with no pooling: on a handful of sales a scale is noise, so look at points "
+      "and lean on the region. Compare cod with flat_cod to see whether a curve is worth having, compare the "
+      "three markets with each other, and check any curve you use with preview_land_tables. Name the set with "
+      "neighborhoods or the filters, as for pooled_ratio_study.",
+      arguments={"neighborhoods": described(arr(INT), "Neighborhood ids"),
+                 "include_children": described(BOOL, "With neighborhoods: also everything under each"),
+                 **NEIGHBORHOOD_FILTERS,
+                 "unit": described(STR, "The unit of measure to size parcels in (default: the one most of their "
+                                        "land tables use). Not Lot"),
+                 "breakpoints": described(INT, f"How many breakpoints to fit, 0 to {size_fit.MAX_BREAKPOINTS} "
+                                               "(default 2)"),
+                 "intercept": described(BOOL, "Also fit a value every parcel starts from (default false)"),
+                 "market": described({"type": "string", "enum": list(size_fit.MARKETS)},
+                                     "Fit only this market (default: all three)")},
+      result={"neighborhoods": INT, "unit": STR, "breakpoints": INT,
+              "vacant": FIT | {"type": ["object", "null"]}, "improved": FIT | {"type": ["object", "null"]},
+              "roll": FIT | {"type": ["object", "null"]}, "notes": arr(STR)})
+def fit_size_curve(ctx: Context, arguments: dict) -> dict:
+    session, model = ctx.session, ctx.session.neighborhoods
+    indices = _neighborhood_set(ctx, arguments)
+    if not indices:
+        raise ToolError("No neighborhoods match, so there is nothing to fit.")
+    names = session.dataset.unit_names()
+    if arguments.get("unit") is not None:
+        unit = next((n for n in names if n.lower() == str(arguments["unit"]).strip().lower()), None)
+        if unit is None:
+            raise ToolError(f"unit must be one of: {', '.join(n for n in names if n != LOT)}")
+    else:
+        used = [model.neighborhoods[i].table.unit for i in indices if model.neighborhoods[i].table is not None]
+        used = [u for u in used if u != LOT]
+        unit = max(set(used), key=used.count) if used else next((n for n in names if n != LOT), None)
+    if unit is None or unit == LOT:
+        raise ToolError("A size curve needs a unit of measure with sizes: every parcel is 1 Lot. Give unit, one "
+                        f"of: {', '.join(n for n in names if n != LOT) or '(none is mapped in this session)'}.")
+    breakpoints = _integer(arguments.get("breakpoints", 2), "breakpoints")
+    if not 0 <= breakpoints <= size_fit.MAX_BREAKPOINTS:
+        raise ToolError(f"breakpoints must be from 0 to {size_fit.MAX_BREAKPOINTS}")
+    markets = [_choice(arguments, "market", size_fit.MARKETS, "")] if arguments.get("market") else size_fit.MARKETS
+
+    def report(market: str) -> dict:
+        fit = size_fit.fit_market(session, indices, unit, market, breakpoints, bool(arguments.get("intercept")))
+        if isinstance(fit, str):
+            return {"problem": fit, "points": 0, "left_out": 0, "rate": None, "cod": None, "flat_rate": None,
+                    "flat_cod": None, "levels_total": 0, "levels": []}
+        levels = sorted(fit.levels, key=lambda g: fit.counts[g], reverse=True) if len(indices) > 1 else []
+        return {"problem": None, "points": fit.n, "left_out": fit.left_out, "rate": fit.rate.to_dict(),
+                "cod": serialize.rounded(fit.cod, 2), "flat_rate": fit.flat_rate,
+                "flat_cod": serialize.rounded(fit.flat_cod, 2), "levels_total": len(levels),
+                "levels": [{"id": g, "points": fit.counts[g], "scale": round(fit.levels[g], 4)}
+                           for g in levels[:MAX_LISTED]]}
+
+    result = {market: report(market) if market in markets else None for market in size_fit.MARKETS}
+    notes = []
+    thin = {market: sum(level["points"] < MIN_SALES for level in fit["levels"])
+            for market, fit in result.items() if fit and fit["levels"]}
+    for market, count in thin.items():
+        if count:
+            notes.append(f"{market}: {count} of the listed neighborhoods have fewer than {MIN_SALES} points. "
+                         "Their scales are not supported by their own evidence: use the region's level for them, "
+                         "or say what you rest theirs on.")
+    return {"neighborhoods": len(indices), "unit": unit, "breakpoints": breakpoints} | result | {"notes": notes}
 
 
 # Many neighborhoods at once. Tables are named once and then assigned, each neighborhood with
@@ -1825,15 +2156,26 @@ def solve_rate(ctx: Context, arguments: dict) -> dict:
 # when they don't. The same arguments preview a batch (below) and apply it (under Editing).
 
 MAX_BATCH = 500
+MOST_MOVED, MAX_NOTABLE = 10, 50
 BATCH_ARGUMENTS = {
     "tables": described({"type": "object", "additionalProperties": TEMPLATE_SCHEMA},
                         "Land tables by a name of your choosing, each written once. A table's rate may be left "
                         "out when every edit that uses it gives its own"),
     "edits": described(arr(obj({
         "neighborhood": HOOD,
-        "table": described(N_STR, "The name of one of tables, or null to remove this neighborhood's land table"),
-        "rate": described(NUM, "This neighborhood's rate, in dollars per unit (default: the named table's own)"),
-    }, ["neighborhood", "table"])), f"One per neighborhood, at most {MAX_BATCH}"),
+        "name": NAME_CHECK,
+        "table": described(N_STR, "The name of one of tables, or null to remove this neighborhood's land table. "
+                                  "Leave table out altogether to keep the table the neighborhood has and change "
+                                  "only its rate"),
+        "rate": described(NUM, "This neighborhood's flat rate, in dollars per unit (default: the named table's "
+                               "own)"),
+        "scale": described(NUM, "In place of rate: a factor on the table's rate. This is how a neighborhood gets "
+                                "its level under a marginal rate table: every rate and the intercept times scale"),
+    }, ["neighborhood"])), f"One per neighborhood, at most {MAX_BATCH}"),
+    "show": described({"type": "string", "enum": ["notable", "all"]},
+                      f"Which neighborhoods the result lists. notable (default): those with a statistic out of "
+                      f"range and the {MOST_MOVED} whose median moved most, worst first, at most {MAX_NOTABLE}. "
+                      "all: every one, in the order sent"),
 }
 BATCH_ROW = obj({"id": INT, "name": STR, "changed": described(BOOL, "false when it already had exactly this "
                                                                     "table"),
@@ -1842,8 +2184,12 @@ BATCH_ROW = obj({"id": INT, "name": STR, "changed": described(BOOL, "false when 
                  **HEADLINE}, ["id", "name", "changed"])
 BATCH_RESULT = {
     "edits": INT, "changed": described(INT, "Neighborhoods whose table differs from what they had"),
+    "without_sales": described(INT, "Neighborhoods in the batch with no vacant sale to judge their table by"),
+    "listed": described(STR, "notable or all: which neighborhoods are listed below"),
+    "not_listed": described(INT, "Neighborhoods in the batch left out of the list (nothing out of range)"),
     "pooled": described(obj({"before": RATIO, "after": RATIO}, nullable=True),
                         "One ratio study over all the batch's neighborhoods, before and after"),
+    "warnings": WARNINGS,
     "neighborhoods": arr(BATCH_ROW),
 }
 
@@ -1864,17 +2210,17 @@ def _read_batch(ctx: Context, arguments: dict) -> tuple[list[tuple[int, LandTabl
             errors += [f"Table \"{name}\": {message}" for message in exc.messages]
     listed = arguments.get("edits")
     if not isinstance(listed, list) or not listed:
-        return [], [*errors, "edits must list at least one {\"neighborhood\", \"table\"}"]
+        return [], [*errors, "edits must list at least one {\"neighborhood\", \"table\" or \"rate\"}"]
     if len(listed) > MAX_BATCH:
         return [], [*errors, f"A batch holds at most {MAX_BATCH} edits (got {len(listed)}): split it into several"]
     edits: list[tuple[int, LandTable | None]] = []
     seen: set[int] = set()
     for position, entry in enumerate(listed, 1):
         where = f"Edit {position}"
-        if not isinstance(entry, dict) or "neighborhood" not in entry or "table" not in entry:
-            errors.append(f"{where} must be an object with \"neighborhood\" and \"table\"")
+        if not isinstance(entry, dict) or "neighborhood" not in entry:
+            errors.append(f"{where} must be an object with \"neighborhood\" and \"table\" or \"rate\"")
             continue
-        unknown = sorted(set(entry) - {"neighborhood", "table", "rate"})
+        unknown = sorted(set(entry) - {"neighborhood", "name", "table", "rate", "scale"})
         if unknown:
             errors.append(f"{where}: unknown key(s) {', '.join(unknown)}")
         try:
@@ -1887,33 +2233,68 @@ def _read_batch(ctx: Context, arguments: dict) -> tuple[list[tuple[int, LandTabl
             errors.append(f"{where}: this neighborhood is in the batch more than once")
             continue
         seen.add(index)
-        name, rate = entry["table"], entry.get("rate")
-        if name is None:
-            if rate is not None:
+        problem = _check_name(ctx, index, entry.get("name"))
+        if problem:
+            errors.append(f"{where}: {problem}")
+            continue
+        rate, scale = entry.get("rate"), entry.get("scale")
+        if rate is not None and (isinstance(rate, bool) or not isinstance(rate, (int, float))
+                                 or not np.isfinite(rate) or rate < 0):
+            errors.append(f"{where}: rate must be a number, 0 or more (dollars per unit)")
+            continue
+        if scale is not None and (isinstance(scale, bool) or not isinstance(scale, (int, float))
+                                  or not np.isfinite(scale) or scale <= 0):
+            errors.append(f"{where}: scale must be a number above 0 (1 leaves the rate as it is)")
+            continue
+        if rate is not None and scale is not None:
+            errors.append(f"{where}: give rate or scale, not both")
+            continue
+        if "table" not in entry:  # keep its table, change its rate
+            current = model.neighborhoods[index].table
+            if rate is None and scale is None:
+                errors.append(f"{where}: nothing to change. Give table (a name, or null), or a rate or scale to "
+                              "keep its table with")
+            elif current is None:
+                errors.append(f"{where}: it has no land table to keep, so a rate alone is not enough. Name one of "
+                              "tables")
+            elif scale is not None:
+                edits.append((index, LandTable(current.unit, current.rate.scaled(scale), current.adjustments)))
+            elif not isinstance(current.rate, FlatRate):
+                errors.append(f"{where}: its land table has a {current.rate.type} rate, which a single rate would "
+                              "replace. Give scale to move its level and keep its shape, or name a table")
+            else:
+                edits.append((index, LandTable(current.unit, FlatRate(float(rate)), current.adjustments)))
+            continue
+        table_name = entry["table"]
+        if table_name is None:
+            if rate is not None or scale is not None:
                 errors.append(f"{where}: a rate needs a table (table is null, which removes the land table)")
             edits.append((index, None))
             continue
-        if not isinstance(name, str) or name not in named:
+        if not isinstance(table_name, str) or table_name not in named:
             errors.append(f"{where}: table must be the name of one of tables ({', '.join(named) or 'none given'}) "
-                          f"or null, not {name!r}")
+                          f"or null, not {table_name!r}")
             continue
-        if name not in templates:
+        if table_name not in templates:
             continue  # that table's own problems are already listed
-        template, has_rate = templates[name]
-        if rate is None:
-            if not has_rate:
-                errors.append(f"{where}: no rate. Table \"{name}\" has none, so give this edit one")
-                continue
+        template, has_rate = templates[table_name]
+        if rate is None and not has_rate:
+            errors.append(f"{where}: no rate. Table \"{table_name}\" has none, so give this edit one"
+                          + (" (a scale needs a rate to multiply)" if scale is not None else ""))
+        elif scale is not None:
+            edits.append((index, LandTable(template.unit, template.rate.scaled(scale), template.adjustments)))
+        elif rate is None:
             edits.append((index, template))
-        elif isinstance(rate, bool) or not isinstance(rate, (int, float)) or not np.isfinite(rate) or rate < 0:
-            errors.append(f"{where}: rate must be a number, 0 or more (dollars per unit)")
+        elif has_rate and not isinstance(template.rate, FlatRate):
+            errors.append(f"{where}: table \"{table_name}\" has a {template.rate.type} rate, which a single rate "
+                          "would replace. Give scale to set this neighborhood's level")
         else:
             edits.append((index, LandTable(template.unit, FlatRate(float(rate)), template.adjustments)))
     return edits, errors
 
 
 def _batch_report(ctx: Context, edits: list[tuple[int, LandTable | None]], before: np.ndarray, after: np.ndarray,
-                  changed: set[int]) -> dict:
+                  changed: set[int], show: str) -> dict:
     """What a batch does to its neighborhoods: a line for each and one pooled ratio study,
     under the land values ``before`` and ``after``."""
     session, model = ctx.session, ctx.session.neighborhoods
@@ -1925,63 +2306,120 @@ def _batch_report(ctx: Context, edits: list[tuple[int, LandTable | None]], befor
              "parcels": int(counts[index]), "table_hash": serialize.table_hash(table),
              "median_before": serialize.rounded(was[index].median, 4)} | serialize.headline(now[index])
             for index, table in edits]
+    listed = rows
+    if show == "notable":
+        def moved(row: dict) -> float:
+            return -1.0 if None in (row["median"], row["median_before"]) else abs(row["median"] - row["median_before"])
+
+        most = {row["id"] for row in sorted(rows, key=moved, reverse=True)[:MOST_MOVED] if moved(row) > 0}
+        listed = [row for row in rows if row["flags"] or row["id"] in most]
+        listed.sort(key=lambda row: (row["median"] is None, -abs((row["median"] or 1.0) - 1.0)))
+        listed = listed[:MAX_NOTABLE]
     return {"edits": len(edits), "changed": len(changed),
+            "without_sales": sum(now[index].n == 0 for index in indices),
+            "listed": show, "not_listed": len(rows) - len(listed),
             "pooled": {"before": serialize.ratio_study(ratio_studies(session, mask, before)[0]),
                        "after": serialize.ratio_study(ratio_studies(session, mask, after)[0])},
-            "neighborhoods": rows}
+            "warnings": list(dict.fromkeys(w for table in {id(t): t for _, t in edits}.values()
+                                           for w in _table_warnings(ctx, table))),
+            "neighborhoods": listed}
 
 
 @tool("preview_land_tables",
       "Try land tables on many neighborhoods at once WITHOUT changing anything: the batch form of "
       "preview_land_table, taking the same tables and edits as set_land_tables. Name each table once under "
-      "tables, then list the neighborhoods under edits, each with the table's name and its own rate. Returns a "
-      "line per neighborhood (its ratio study under the candidate, and its median before) and one ratio study "
-      "pooled over all of them, before and after. If anything in the batch is invalid, valid is false and errors "
-      "lists every problem.",
+      "tables, then list the neighborhoods under edits, each with the table's name and its own rate. An edit "
+      "with a rate (or a scale) and no table keeps the neighborhood's own table and changes only its rate: "
+      "that is how to re-level a region. Returns one ratio study pooled over the batch, before and after, and "
+      "a line for each "
+      "neighborhood worth a look (its ratio study under the candidate, and its median before); show all lists "
+      "every one. If anything in the batch is invalid, valid is false and errors lists every problem.",
       arguments=BATCH_ARGUMENTS, required=["edits"],
       result={"valid": BOOL, "errors": arr(STR), **BATCH_RESULT}, rows="neighborhoods")
 def preview_land_tables(ctx: Context, arguments: dict) -> dict:
     session, model = ctx.session, ctx.session.neighborhoods
+    show = _choice(arguments, "show", ("notable", "all"), "notable")
     edits, errors = _read_batch(ctx, arguments)
     if errors:
-        return {"valid": False, "errors": errors, "edits": 0, "changed": 0, "pooled": None, "neighborhoods": []}
+        return {"valid": False, "errors": errors, "edits": 0, "changed": 0, "without_sales": 0, "listed": show,
+                "not_listed": 0, "pooled": None, "warnings": [], "neighborhoods": []}
     after = session.land_values.copy()
     for index, table in edits:
         parcels, values = session.values_for(index, table)
         after[parcels] = values
     changed = {index for index, table in edits if model.neighborhoods[index].table != table}
-    return {"valid": True, "errors": []} | _batch_report(ctx, edits, session.land_values, after, changed)
+    return {"valid": True, "errors": []} | _batch_report(ctx, edits, session.land_values, after, changed, show)
+
+
+def _market_signal(found) -> dict | None:
+    return None if found is None else {"strength": round(found.strength, 3), "direction": found.direction,
+                                       "sales": found.n}
+
+
+MARKET_SIGNAL = obj({"strength": NUM, "direction": INT, "sales": INT}, nullable=True)
 
 
 @tool("rank_adjustment_candidates",
-      "Which adjustment next? Ranks every field by how strongly it tracks where a land table over- or "
-      "under-values against the neighborhood's sales (the residual, ln(table land ÷ market land)). A screening "
-      "hint only: the association is marginal (fields overlap) and only as reliable as the sale count. For "
-      "continuous fields strength is |Spearman rho| and direction says whether the table over-values (+1) or "
-      "under-values (−1) as the field rises; for categorical fields strength is epsilon-squared.",
-      arguments={"neighborhood": HOOD,
+      "Which adjustment next? Ranks fields by how strongly each tracks where a land table over- or under-values "
+      "against the neighborhood's sales (the residual, ln(table land ÷ market land)). Vacant and improved sales "
+      "are measured apart and each field has a strength in each: pooled, any building attribute would rank "
+      "first just for telling the two kinds of sale apart. The list is sorted by the vacant strength, or the "
+      "improved one where there are too few vacant sales (basis says which). A screening hint only: the "
+      "association is marginal (fields overlap) and only as reliable as the sale count. For continuous fields "
+      "strength is |Spearman rho| and direction says whether the table over-values (+1) or under-values (−1) as "
+      "the field rises; for categorical fields strength is epsilon-squared over the categories with 3 or more "
+      "sales. where says which category, or which side of a cut, the effect is in. Numeric fields that track "
+      "each other almost exactly are one row (also names the others). With neighborhoods, a region is ranked "
+      "as one, each neighborhood under its own applied table and with its own level taken out first, so what "
+      "ranks is what explains the differences inside neighborhoods and not their being at different levels.",
+      arguments={"neighborhood": HOOD, **A_SET,
                  "table": brief(TABLE_SCHEMA, "The table to measure residuals of (default: the applied table). "
                                               + TABLE_FORMAT),
-                 "limit": described(INT, "Fields to return, strongest first (default 20)")},
-      required=["neighborhood"],
-      result={"scope": HOOD_REF, "note": N_STR, "total": INT,
-              "candidates": arr(obj({"field": STR, "label": STR, "kind": STR, "measure": STR, "strength": NUM,
-                                     "direction": INT, "sales": INT}))})
+                 "limit": described(INT, "Fields to return, strongest first (default 10)"),
+                 "every_field": described(BOOL, "Also rank the fields categorised as building or other, which "
+                                                "are left out by default (default false)")},
+      result={"scope": described(N_HOOD_REF, "null for a set of neighborhoods"),
+              "neighborhoods": described(INT, "How many were ranked together"), "note": N_STR, "total": INT,
+              "left_out": described(INT, "Fields not ranked because they are categorised as describing the "
+                                         "building, or as not a parcel attribute (see list_fields)"),
+              "basis": described(N_STR, "The market the list is sorted by: vacant, or improved (price less "
+                                        "depreciated cost) where vacant sales are too few"),
+              "candidates": arr(obj({
+                  "field": STR, "label": STR, "kind": STR, "measure": STR,
+                  "strength": described(NUM, "In the basis market"), "direction": INT, "sales": INT,
+                  "vacant": MARKET_SIGNAL, "improved": MARKET_SIGNAL,
+                  "where": described(N_STR, "Where the effect is largest, in the basis market"),
+                  "also": described(arr(STR), "Near-identical fields folded into this row")}))})
 def rank_adjustment_candidates(ctx: Context, arguments: dict) -> dict:
     session = ctx.session
-    index = _neighborhood(ctx, arguments["neighborhood"])
-    limit, _ = _page(arguments, 20)
-    table = _candidate_table(ctx, arguments, index)
-    signals = residual_signal(session, np.flatnonzero(_members(ctx, index)), table)
+    index, indices = _one_or_several(ctx, arguments)
+    limit, _ = _page(arguments, 10)
+    left_out = frozenset() if arguments.get("every_field") else session.dataset.not_land_fields()
+    if index is None:
+        if "table" in arguments:
+            raise ToolError("table is for one neighborhood. A set is ranked under each neighborhood's applied "
+                            "table.")
+        table = True  # each neighborhood's own
+        signals = pooled_residual_signal(session, indices, left_out)
+    else:
+        table = _candidate_table(ctx, arguments, index)
+        signals = residual_signal(session, np.flatnonzero(_members(ctx, index)), table, left_out)
     note = None
     if table is None:
         note = "This neighborhood has no land table, so there are no residuals to rank against."
     elif not signals:
         note = "Nothing to rank: it needs enough of the neighborhood's sales (with prices) to measure residuals."
-    return {"scope": _ref(ctx, index), "note": note, "total": len(signals), "candidates": [{
-        "field": s.field, "label": s.label, "kind": s.kind,
-        "measure": "spearman_rho_abs" if s.kind == CONTINUOUS else "epsilon_squared",
-        "strength": s.strength, "direction": s.direction, "sales": s.n} for s in signals[:limit]]}
+    elif signals[0].basis != "vacant":
+        note = ("Too few vacant sales here to rank on, so this is sorted by the improved sales (price less "
+                "depreciated cost). Their residuals carry the cost side's errors: a field that describes the "
+                "building may rank for that reason and not for the land.")
+    return {"scope": _ref(ctx, index), "neighborhoods": len(indices), "note": note, "total": len(signals),
+            "left_out": len(left_out), "basis": signals[0].basis if signals else None, "candidates": [{
+                "field": s.field, "label": s.label, "kind": s.kind,
+                "measure": "spearman_rho_abs" if s.kind == CONTINUOUS else "epsilon_squared",
+                "strength": s.strength, "direction": s.direction, "sales": s.n,
+                "vacant": _market_signal(s.vacant), "improved": _market_signal(s.improved),
+                "where": describe_where(s) or None, "also": s.also} for s in signals[:limit]]}
 
 
 @tool("suggest_adjustment_amount",
@@ -1989,11 +2427,14 @@ def rank_adjustment_candidates(ctx: Context, arguments: dict) -> dict:
       "multiply: calibrates the matched parcels' per-unit table value to their sales' per-unit market value. "
       "add: a flat shift aligning the matched parcels' median land value with the rest of the neighborhood. "
       f"add with per: the best-fit slope of the table's dollar residual on the counted quantity (known-good sales "
-      f"weigh {KNOWN_GOOD_WEIGHT:g}x). base_table is the land table WITHOUT the adjustment being sized. A starting "
-      "point, not an answer: check it with preview_land_table.",
+      f"weigh {KNOWN_GOOD_WEIGHT:g}x). multiply and add with per rest on sales, so they answer twice, under vacant "
+      "and under improved (price less depreciated cost): the two are often different markets, they are never "
+      "blended, and amount is left null for you to choose between them with the appraiser. A multiply answer "
+      "gives the matched sales' median ratio before and after. base_table is the land table WITHOUT the "
+      "adjustment being sized. A starting point, not an answer: check it with preview_land_table.",
       arguments={
           "neighborhood": HOOD,
-          "condition": brief(FILTER_SCHEMA, f"The parcels the adjustment would apply to. {FILTER_FORMAT}"),
+          "condition": a_filter(f"The parcels the adjustment would apply to. {FILTER_FORMAT}"),
           "kind": {"type": "string", "enum": [MULTIPLY, ADD]},
           "per": described(STR, "For a per-unit addition: the numeric field to count"),
           "above": described(NUM, "With per: count only the quantity above this threshold"),
@@ -2001,8 +2442,12 @@ def rank_adjustment_candidates(ctx: Context, arguments: dict) -> dict:
                                             + TABLE_FORMAT)},
       required=["neighborhood", "condition", "kind"],
       result={"scope": HOOD_REF, "matched_parcels": INT,
-              "amount": described(N_NUM, "null when there is nothing to base a guess on (see reason)"),
+              "amount": described(N_NUM, "The flat addition's guess. null for multiply and add with per, which "
+                                         "answer under vacant and improved, and when there is nothing to base a "
+                                         "guess on (see reason)"),
               "reason": N_STR, "basis": N_STR,
+              "vacant": described(N_OBJ, "The answer the vacant sales support: amount, sales, and what it rests on"),
+              "improved": described(N_OBJ, "The answer the improved sales support"),
               "details": described(obj(), "The numbers behind the guess")})
 def suggest_adjustment_amount(ctx: Context, arguments: dict) -> dict:
     session, dataset = ctx.session, ctx.session.dataset
@@ -2015,7 +2460,8 @@ def suggest_adjustment_amount(ctx: Context, arguments: dict) -> dict:
     parcels = np.flatnonzero(_members(ctx, index))
     matched = condition.mask(parcels, dataset.characteristic)
     result = {"scope": _ref(ctx, index), "matched_parcels": int(matched.sum()), "amount": None, "reason": None,
-              "basis": None, "details": {}}
+              "basis": None, "vacant": None, "improved": None, "details": {}}
+    choose = "Two markets, two answers: see vacant and improved, and choose with the appraiser."
     per = arguments.get("per")
     if per is not None:
         if kind != ADD:
@@ -2024,29 +2470,38 @@ def suggest_adjustment_amount(ctx: Context, arguments: dict) -> dict:
         above = arguments.get("above") or 0.0
         if not isinstance(above, (int, float)) or isinstance(above, bool) or above < 0:
             raise ToolError("above must be a number, 0 or more")
-        guess = per_unit_fit(session, parcels[matched], base, key, float(above))
-        if not isinstance(guess, PerUnitFit):
-            return result | {"reason": guess}
         name = dataset.field_label(key).lower()
+
+        def slope(market: str) -> dict:
+            fit = per_unit_fit(session, parcels[matched], base, key, float(above), market)
+            if not isinstance(fit, PerUnitFit):
+                return {"amount": None, "sales": 0, "problem": fit}
+            return {"amount": fit.slope, "sales": fit.n, "problem": None, "known_good_sales": fit.n_known_good,
+                    "r2": fit.r2, "intercept": fit.intercept, "typical_market_land": fit.typical_land,
+                    "note": (f"The matched parcels also run about ${abs(fit.intercept):,.0f} "
+                             f"{'low' if fit.intercept > 0 else 'high'} overall, apart from {name}: consider a "
+                             "flat adjustment too.") if fit.large_intercept else None}
+
         return result | {
-            "amount": guess.slope,
-            "basis": f"Best-fit slope of the table's residual on {name}: {guess.n} sales, R² {guess.r2:.2f}",
-            "details": {"per": key, "above": above, "sales": guess.n, "known_good_sales": guess.n_known_good,
-                        "r2": guess.r2, "intercept": guess.intercept, "typical_market_land": guess.typical_land,
-                        "large_intercept": guess.large_intercept,
-                        "note": (f"The matched parcels also run about ${abs(guess.intercept):,.0f} "
-                                 f"{'low' if guess.intercept > 0 else 'high'} overall, apart from {name}: "
-                                 "consider a flat adjustment too.") if guess.large_intercept else None}}
+            "reason": choose, "basis": f"Best-fit slope of the table's dollar residual on {name}, in each market",
+            "vacant": slope("vacant"), "improved": slope("improved"), "details": {"per": key, "above": above}}
     if kind == MULTIPLY:
         guess = guess_multiplier(session, parcels, base, matched)
         if isinstance(guess, str):
             return result | {"reason": guess}
+
+        def calibrated(found) -> dict:
+            return {"amount": found.amount, "sales": found.n, "problem": found.problem,
+                    "market_per_unit": found.market_per_unit,
+                    "median_ratio_before": serialize.rounded(found.ratio_before, 4),
+                    "median_ratio_after": serialize.rounded(found.ratio_after, 4)}
+
         return result | {
-            "amount": guess.amount,
-            "basis": f"Calibrates to market: table ${guess.table_per_unit:,.2f}/unit → market "
-                     f"${guess.market_per_unit:,.2f}/unit ({guess.n} sale observations)",
-            "details": {"table_per_unit": guess.table_per_unit, "market_per_unit": guess.market_per_unit,
-                        "sale_observations": guess.n}}
+            "reason": choose,
+            "basis": f"Calibrates the matched parcels' table value of ${guess.table_per_unit:,.2f}/unit to each "
+                     "market's value per unit",
+            "vacant": calibrated(guess.vacant), "improved": calibrated(guess.improved),
+            "details": {"table_per_unit": guess.table_per_unit}}
     guess = guess_addition(session, parcels, base, matched)
     if isinstance(guess, str):
         return result | {"reason": guess}
@@ -2058,14 +2513,17 @@ def suggest_adjustment_amount(ctx: Context, arguments: dict) -> dict:
                     "matched_valued_parcels": guess.n_matched, "rest_valued_parcels": guess.n_rest}}
 
 
+SALES_SCOPES = ("all", "parent", "neighborhood")
 PREMIUM = obj({"percent": NUM, "low": described(N_NUM, "95% range"), "high": N_NUM,
                "dollars": described(NUM, "At the median sale"), "dollars_per_unit": N_NUM, "median_value": NUM,
                "t": N_NUM}, nullable=True)
 
 
-@tool("check_adjustment_against_market",
-      "Check an amenity (an adjustment's filter) against the market: is its premium booked as land or as "
-      "building, and does the assessed premium match what buyers pay? Fits ln(sale price), ln(land value) and "
+@tool("check_land_building_allocation",
+      "Is an amenity's premium booked as land or as building, and does what is booked match what buyers pay? "
+      "(The app's \"Check against market\" on an adjustment.) It is not a check of whether an adjustment is the "
+      "right size for the land: it uses improved sales only, because only they have a building to hold value "
+      "that belongs to the land. Read verdict first. Fits ln(sale price), ln(land value) and "
       "ln(depreciated cost) on the same improved sales, with structural controls and neighborhood fixed effects. "
       "A building share well above 0 means the cost side carries location value the land table should hold; a "
       "market range spanning 0 (market_distinguishable false) means the sales can't pin the premium down, so "
@@ -2074,32 +2532,39 @@ PREMIUM = obj({"percent": NUM, "low": described(N_NUM, "95% range"), "high": N_N
       arguments={
           "neighborhood": HOOD,
           "adjustment": described(INT, "Position (0-based) of the adjustment in the table, or give condition"),
-          "condition": brief(FILTER_SCHEMA, f"The amenity, when not naming an adjustment. {FILTER_FORMAT}"),
+          "condition": a_filter(f"The amenity, when not naming an adjustment. {FILTER_FORMAT}"),
           "table": brief(TABLE_SCHEMA, "A candidate table for this neighborhood (default: the applied table). "
                                        + TABLE_FORMAT),
-          "scope": described({"type": "string", "enum": ["all", "neighborhood"]},
-                             "all (default): every neighborhood's sales, with neighborhood fixed effects (more "
-                             "sales). neighborhood: this neighborhood's sales only"),
+          "scope": described({"type": "string", "enum": list(SALES_SCOPES)},
+                             "Whose sales to use. all (default): every neighborhood's, with neighborhood fixed "
+                             "effects (more sales, but mostly whatever the county mostly is). parent: this "
+                             "neighborhood's parent and everything under it. neighborhood: this one's only"),
+          "neighborhoods": described(arr(INT), "In place of scope: the neighborhoods whose sales to use, with "
+                                               "fixed effects. Name the ones that are alike (the other "
+                                               "commercial neighborhoods, say); the app can't tell which are"),
           "controls": described(arr(STR), "Numeric fields to control for, e.g. living area, age, lot size "
                                           "(default: the table's unit of measure)"),
           "per": described(N_STR, "Also express premiums per unit of this numeric field (default: what a per-unit "
                                   "adjustment counts, else the table's unit); null for none")},
       required=["neighborhood"],
       result={
+          "verdict": described(STR, "What to take from this, in a sentence. Read it before any of the numbers"),
           "scope": HOOD_REF, "amenity": STR, "sales_scope": STR,
           "problem": described(N_STR, "Why nothing could be estimated"),
           "sales": described(INT, "Improved sales in the regressions"), "sales_with_amenity": INT,
-          "neighborhoods": INT, "controls": arr(STR),
+          "neighborhoods": described(INT, "Neighborhoods those sales are in (the fixed effects). A sale needs a "
+                                          "land value to be used, so only neighborhoods with a land table count"),
+          "controls": arr(STR),
           "market": PREMIUM, "land": PREMIUM, "building": PREMIUM,
           "assessed_dollars": described(N_NUM, "Land + building premium"), "assessed_dollars_per_unit": N_NUM,
           "per": N_STR, "mean_quantity": N_NUM,
           "building_share": described(N_NUM, "Building $ ÷ (land $ + building $)"),
           "building_share_highlighted": described(BOOL, "Above 50%: location value is likely booked as building"),
           "opposite_signs": BOOL, "market_distinguishable": N_BOOL,
-          "assessed_over_market": N_NUM,
+          "assessed_over_market": described(N_NUM, "null when the market premium can't be told from zero"),
           "assessed_highlighted": described(N_BOOL, "The assessed premium is not within 75–125% of the market's"),
       })
-def check_adjustment_against_market(ctx: Context, arguments: dict) -> dict:
+def check_land_building_allocation(ctx: Context, arguments: dict) -> dict:
     session, dataset = ctx.session, ctx.session.dataset
     index = _neighborhood(ctx, arguments["neighborhood"])
     table = _candidate_table(ctx, arguments, index)
@@ -2134,12 +2599,29 @@ def check_adjustment_against_market(ctx: Context, arguments: dict) -> dict:
         above = chosen.above if chosen is not None and per == chosen.per else 0.0
         quantity = excess_quantity(dataset.characteristic(per), above)
 
-    sales_scope = _choice(arguments, "scope", ("all", "neighborhood"), "all")
-    mask = np.ones(session.layer.n_parcels, dtype=bool) if sales_scope == "all" else _members(ctx, index)
+    sales_scope = _choice(arguments, "scope", SALES_SCOPES, "all")
+    model = session.neighborhoods
+    if arguments.get("neighborhoods") is not None:
+        if "scope" in arguments:
+            raise ToolError("Give scope or neighborhoods, not both.")
+        named = arguments["neighborhoods"]
+        if not isinstance(named, list) or not named:
+            raise ToolError("neighborhoods must be a list of neighborhood ids")
+        sales_scope = "neighborhoods"
+        mask = np.isin(model.assignment, [_neighborhood(ctx, value) for value in named])
+    elif sales_scope == "all":
+        mask = np.ones(session.layer.n_parcels, dtype=bool)
+    elif sales_scope == "parent":
+        parent = model.neighborhoods[index].parent
+        if parent is None:
+            raise ToolError("The root neighborhood has no parent: use scope \"all\" or name neighborhoods.")
+        mask = model.subtree_mask(parent)[model.assignment]
+    else:
+        mask = _members(ctx, index)
     land = preview(session, index, table).land if "table" in arguments else session.land_values
     check = amenity_allocation(session, condition, mask, controls, land, quantity)
-    return {"scope": _ref(ctx, index), "amenity": session.describe_condition(condition), "sales_scope": sales_scope,
-            "per": per} | serialize.amenity(check)
+    return serialize.amenity(check) | {"scope": _ref(ctx, index), "amenity": session.describe_condition(condition),
+                                       "sales_scope": sales_scope, "per": per}
 
 
 # --- Editing (Full access only) --------------------------------------------------------------
@@ -2176,6 +2658,12 @@ SUMMARY_LINE = obj({"parcels": INT, "valued": described(INT, "Parcels with a lan
                     "total_land_value": N_NUM, **HEADLINE})
 
 
+def _refuse_unless_named(ctx: Context, index: int, arguments: dict) -> None:
+    problem = _check_name(ctx, index, arguments.get("name"))
+    if problem:
+        raise ToolError(f"Nothing was changed: {problem}.")
+
+
 def _refuse_if_user_is_editing(ctx: Context, neighborhoods: list[int]) -> None:
     if ctx.unapplied is not None and ctx.unapplied in neighborhoods:
         name = ctx.session.neighborhoods.neighborhoods[ctx.unapplied].name
@@ -2193,6 +2681,7 @@ def _refuse_if_user_is_editing(ctx: Context, neighborhoods: list[int]) -> None:
       "and metrics over again: get_neighborhood and get_metrics have those. For many neighborhoods, use "
       "set_land_tables.",
       arguments={"neighborhood": HOOD,
+                 "name": NAME_CHECK,
                  "table": brief(N_TABLE_SCHEMA, f"The whole table to apply, or null for none. {TABLE_FORMAT}"),
                  "rationale": RATIONALE},
       required=["neighborhood", "table", "rationale"], read_only=False,
@@ -2209,6 +2698,7 @@ def set_land_table(ctx: Context, arguments: dict) -> dict:
     index = _neighborhood(ctx, arguments["neighborhood"])
     origin = _origin(ctx, arguments)
     table = validate.land_table(session.dataset, arguments["table"])
+    _refuse_unless_named(ctx, index, arguments)
     _refuse_if_user_is_editing(ctx, [index])
     changed = ctx.writer.apply_land_table(index, table, origin)
     return {"scope": _ref(ctx, index), "changed": bool(changed), "table_hash": serialize.table_hash(table),
@@ -2218,27 +2708,93 @@ def set_land_table(ctx: Context, arguments: dict) -> dict:
 @tool("set_land_tables",
       "Apply land tables to many neighborhoods as ONE undoable action: a single Undo, yours or the user's, takes "
       "the whole batch back. Needs Full access. Name each table once under tables, then list the neighborhoods "
-      "under edits, each with the table's name and its own rate (table null removes a land table). You state "
-      "every rate: nothing is solved for you. It is all or nothing: if any table is invalid, a neighborhood is "
+      "under edits, each with the table's name and its own rate or scale (table null removes a land table; an "
+      "edit with a rate or scale and no table keeps the neighborhood's own table and changes only its rate). "
+      "You state every rate: nothing is solved for you. It is all or nothing: if any table is invalid, a "
+      "neighborhood is "
       "unknown or listed twice, or the user has unapplied edits on one of them, nothing is changed and every "
       "problem is reported. Check the batch with preview_land_tables first (same arguments). Each table "
-      "replaces the neighborhood's whole table. Returns a line per neighborhood and one ratio study pooled over "
-      f"the batch, before and after. At most {MAX_BATCH} edits per call.",
+      "replaces the neighborhood's whole table. Returns one ratio study pooled over the batch, before and "
+      "after, and a line for each neighborhood worth a look (those out of range, and those that moved most); "
+      f"show all lists every one. At most {MAX_BATCH} edits per call.",
       arguments={"tables": brief(BATCH_ARGUMENTS["tables"], f"Land tables by a name of your choosing. "
                                                            f"{TEMPLATE_FORMAT}"),
-                 "edits": BATCH_ARGUMENTS["edits"], "rationale": RATIONALE},
+                 "edits": BATCH_ARGUMENTS["edits"], "show": BATCH_ARGUMENTS["show"], "rationale": RATIONALE},
       required=["edits", "rationale"], read_only=False,
       result={**BATCH_RESULT, "undo": described(N_STR, "What Undo would now undo")}, rows="neighborhoods")
 def set_land_tables(ctx: Context, arguments: dict) -> dict:
     session = ctx.session
     origin = _origin(ctx, arguments)
+    show = _choice(arguments, "show", ("notable", "all"), "notable")
     edits, errors = _read_batch(ctx, arguments)
     if errors:
         raise ToolError("Nothing was changed: " + "; ".join(errors))
     _refuse_if_user_is_editing(ctx, [index for index, _ in edits])
     before = session.land_values.copy()
     changed = ctx.writer.apply_land_tables(edits, origin)
-    return _batch_report(ctx, edits, before, session.land_values, set(changed)) | {"undo": session.undo_label()}
+    return _batch_report(ctx, edits, before, session.land_values, set(changed), show) | {
+        "undo": session.undo_label()}
+
+
+SALE_FLAGS = {name: code for code, name in FLAG_NAMES.items()}
+SALE_SELECTION = ("neighborhood", "parcel", "filter", "type", "current_flag", "date_from", "date_to")
+FLAGGED = {DISQUALIFIED: "disqualified", KNOWN_GOOD: "marked as known good", UNFLAGGED: "cleared the flag of"}
+
+
+@tool("flag_sales",
+      "Flag sales as one undoable action: disqualified (left out of every metric and all evidence), known_good, "
+      "or unflagged to clear a flag. Needs Full access. This is how sales are left out, for example those after "
+      "an event: the metrics have no date filter. Name the sales by sale_id (from query_sales), or select them "
+      "the way query_sales does (neighborhood, filter, type, date range, current flag), or both to narrow a "
+      "list; with neither nothing is flagged. Look at what you are about to flag first (query_sales with the "
+      "same selection), and say why in the rationale: disqualifying a sale changes every ratio study it was in. "
+      "The user sees it at once and can undo it.",
+      arguments={
+          "flag": {"type": "string", "enum": list(SALE_FLAGS)},
+          "sales": described(arr(INT), "sale_id values"),
+          "neighborhood": HOOD,
+          "include_children": described(BOOL, "Also sales in its sub-neighborhoods (default false)"),
+          "filter": a_filter(f"Only sales of parcels matching this. {FILTER_FORMAT}"),
+          "type": {"type": "string", "enum": ["all", "vacant", "improved"]},
+          "current_flag": described({"type": "string", "enum": ["any", *SALE_FLAGS]}, "Only sales now flagged so"),
+          "parcel": described(STR, "Only sales of this parcel key"),
+          **DATE_ARGUMENTS, "rationale": RATIONALE},
+      required=["flag", "rationale"], read_only=False,
+      result={"flag": STR, "matched": described(INT, "Sales named or selected"),
+              "changed": described(INT, "Of those, sales whose flag changed (the rest had it already)"),
+              "usable_sales": described(INT, "Sales the metrics now use, in the whole session"),
+              "undo": described(N_STR, "What Undo would now undo")})
+def flag_sales(ctx: Context, arguments: dict) -> dict:
+    session, dataset = ctx.session, ctx.session.dataset
+    origin = _origin(ctx, arguments)
+    flag = SALE_FLAGS[_choice(arguments, "flag", tuple(SALE_FLAGS), "")]
+    if dataset.sales is None:
+        raise ToolError("Nothing was changed: this session has no sales.")
+    n = dataset.sales.height
+    keep = np.ones(n, dtype=bool)
+    named = arguments.get("sales")
+    if named is not None:
+        if not isinstance(named, list) or not named:
+            raise ToolError("Nothing was changed: sales must be a list of sale_id values.")
+        ids = np.array([_integer(value, "sale_id") for value in named], dtype=np.int64)
+        missing = ids[(ids < 0) | (ids >= n)]
+        if len(missing):
+            raise ToolError(f"Nothing was changed: there is no sale {int(missing[0])} (sale_id runs from 0 to "
+                            f"{n - 1}; see query_sales).")
+        keep = np.zeros(n, dtype=bool)
+        keep[ids] = True
+    selecting = [name for name in SALE_SELECTION if arguments.get(name) is not None]
+    if named is None and not selecting:
+        raise ToolError("Nothing was changed: say which sales. Give sales (sale_id values), or a selection: "
+                        + ", ".join(SALE_SELECTION) + ".")
+    if selecting:
+        keep &= _select_sales(ctx, arguments, _sale_columns(ctx), "current_flag")
+    chosen = np.flatnonzero(keep)
+    changing = int((session.sale_flags[chosen] != flag).sum())
+    if len(chosen):
+        ctx.writer.flag_sales(chosen, flag, origin)
+    return {"flag": FLAG_NAMES[flag], "matched": len(chosen), "changed": changing,
+            "usable_sales": int(usable(session.sale_flags, dataset.sales).sum()), "undo": session.undo_label()}
 
 
 @tool("apply_land_table_to_children",
@@ -2246,8 +2802,8 @@ def set_land_tables(ctx: Context, arguments: dict) -> dict:
       "one undoable action (the app's \"Apply this land table to all child neighborhoods\"). Needs Full access. "
       "This overwrites every child's own table and adjustments: use it only when the user asked for the "
       "children to match the parent.",
-      arguments={"neighborhood": HOOD, "rationale": RATIONALE}, required=["neighborhood", "rationale"],
-      read_only=False,
+      arguments={"neighborhood": HOOD, "name": NAME_CHECK, "rationale": RATIONALE},
+      required=["neighborhood", "rationale"], read_only=False,
       result={"scope": HOOD_REF, "children": described(INT, "Direct child neighborhoods"),
               "changed": described(arr(HOOD_REF), "The children whose table changed (the rest already had it)"),
               "undo": N_STR})
@@ -2255,6 +2811,7 @@ def apply_land_table_to_children(ctx: Context, arguments: dict) -> dict:
     session, model = ctx.session, ctx.session.neighborhoods
     index = _neighborhood(ctx, arguments["neighborhood"])
     origin = _origin(ctx, arguments)
+    _refuse_unless_named(ctx, index, arguments)
     children = model.children(index)
     if not children:
         raise ToolError(f"Nothing was changed: neighborhood {index} has no child neighborhoods.")
@@ -2270,10 +2827,12 @@ def apply_land_table_to_children(ctx: Context, arguments: dict) -> dict:
       "Undo the latest action, but only if you (a connected model) made it: use it to take back your last edit. "
       "Needs Full access. It never undoes the user's work: if the user has done anything since your edit, it is "
       "refused, and the way to put things back is a new set_land_table. Call it again to step back through "
-      "consecutive edits of yours. A batch (set_land_tables) is one action: this takes all of it back.",
+      "consecutive edits of yours. A batch (set_land_tables) is one action: this takes all of it back. It also "
+      "takes back a flag_sales of yours.",
       read_only=False,
       result={"undone": described(STR, "The action that was undone"),
               "rationale": described(N_STR, "The rationale it was made with"),
+              "sales": described(INT, "Sales whose flag was put back (a flag_sales undone)"),
               "neighborhoods_total": described(INT, "How many neighborhoods' land tables were put back"),
               "neighborhoods": described(arr(HOOD_REF), f"Which (the first {MAX_LISTED})"),
               "undo": described(N_STR, "What Undo would now undo")})
@@ -2291,12 +2850,15 @@ def undo_own_action(ctx: Context, arguments: dict) -> dict:
         touched = list(action.neighborhoods)
     elif isinstance(action, ApplyTableToChildren):
         touched = list(action.children)
-    else:  # a model can only have made land table edits; anything else is left to the user
+    elif isinstance(action, SetSaleFlags):
+        touched = []
+    else:  # a model can only have made land table edits and flagged sales; the rest is left to the user
         raise ToolError(f"Nothing was changed: {action.label} can only be undone by the user.")
     _refuse_if_user_is_editing(ctx, touched)
     origin = {"actor": "model", "client": ctx.client}
     ctx.writer.undo_table_edit(origin)
     return {"undone": action.described(), "rationale": action.origin.get("rationale"),
+            "sales": len(action.sales) if isinstance(action, SetSaleFlags) else 0,
             "neighborhoods_total": len(touched), "neighborhoods": [_ref(ctx, n) for n in touched[:MAX_LISTED]],
             "undo": session.undo_label()}
 

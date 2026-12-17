@@ -14,12 +14,11 @@ import math
 
 import numpy as np
 
-from ..allocation import AmenityCheck, Premium
+from ..allocation import WITHIN, AmenityCheck, Premium, verdict
 from ..land_table import IN, Adjustment, Condition, Filter, LandTable
 from ..metrics import CHD_MIN_PARCELS, CHD_TARGET, TARGETS, Metrics, Range, RatioStudy, RollComparison, in_target
 from ..spatial import SIGNIFICANCE, WINDOW_DAYS, Autocorrelation, SpatialTest
 
-Z95 = 1.96
 BUILDING_SHARE_FLAG = 0.5  # a building share of an amenity's assessed premium above this is highlighted
 
 
@@ -228,7 +227,7 @@ def premium(p: Premium | None, check: AmenityCheck) -> dict | None:
         return None
     return {
         "percent": p.percent,
-        "low": number(math.expm1(p.beta - Z95 * p.se)), "high": number(math.expm1(p.beta + Z95 * p.se)),
+        "low": number(p.low), "high": number(p.high),
         "dollars": p.dollars, "dollars_per_unit": check.per_unit(p.dollars), "median_value": p.median,
         "t": number(p.t),
     }
@@ -236,11 +235,10 @@ def premium(p: Premium | None, check: AmenityCheck) -> dict | None:
 
 def amenity(r: AmenityCheck) -> dict:
     """The "Check against market" table and its reading."""
-    assessed, share, market = r.assessed_dollars, r.building_share, r.market
-    versus = None
-    if assessed is not None and market is not None and market.dollars != 0:
-        versus = assessed / market.dollars
+    assessed, share = r.assessed_dollars, r.building_share
+    versus = r.assessed_over_market  # None when the market premium can't be told from zero
     return {
+        "verdict": verdict(r),
         "problem": r.problem,
         "sales": r.n_sales, "sales_with_amenity": r.n_amenity, "neighborhoods": r.n_groups,
         "controls": list(r.controls),
@@ -250,7 +248,7 @@ def amenity(r: AmenityCheck) -> dict:
         "building_share": share,
         "building_share_highlighted": share is not None and share > BUILDING_SHARE_FLAG,
         "opposite_signs": r.land is not None and r.building is not None and share is None,
-        "market_distinguishable": None if market is None else abs(market.t) >= Z95,
+        "market_distinguishable": r.market_distinguishable,
         "assessed_over_market": versus,
-        "assessed_highlighted": None if versus is None else not 0.75 <= versus <= 1.25,
+        "assessed_highlighted": None if versus is None else not WITHIN[0] <= versus <= WITHIN[1],
     }

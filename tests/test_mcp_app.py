@@ -78,7 +78,7 @@ def rpc(state, method, params=None, token=None):
         return json.loads(response.read())
 
 
-EDITING = ("set_land_table", "set_land_tables", "apply_land_table_to_children", "undo_own_action")
+EDITING = ("set_land_table", "set_land_tables", "flag_sales", "apply_land_table_to_children", "undo_own_action")
 
 
 def call_tool(qapp, state, name, **arguments):
@@ -159,7 +159,7 @@ def test_a_client_reads_the_live_session(qapp, state, window, session):
     assert state.running and state.url.startswith("http://127.0.0.1:")
 
     listed = in_thread(qapp, lambda: rpc(state, "tools/list"))["result"]["tools"]
-    assert len(listed) == 28 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 24
+    assert len(listed) == 30 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 25
     hello = in_thread(qapp, lambda: rpc(state, "initialize", {"protocolVersion": "2025-06-18"}))["result"]
     assert hello["serverInfo"]["name"] == "land-painter" and "read_only" in hello["instructions"]
 
@@ -224,10 +224,11 @@ def test_official_sdk_client_conformance(qapp, state, window):
         "get_neighborhood": {"neighborhood": A}, "query_parcels": {"filter": lake, "limit": 2},
         "query_sales": {"limit": 2}, "get_parcel": {"key": "P0"},
         "preview_land_table": {"neighborhood": B, "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 9}}},
-        "check_adjustment_against_market": {"neighborhood": A, "adjustment": 0},
+        "check_land_building_allocation": {"neighborhood": A, "adjustment": 0},
         "get_data_mappings": {}, "pooled_ratio_study": {"neighborhoods": [A, B]},
         "summarize_parcels": {"group_by": "view", "value": "land_value"},
         "summarize_sales": {"group_by": "quarter"}, "solve_rate": {"neighborhood": A},
+        "fit_size_curve": {"neighborhoods": [A, B]},
         "list_neighborhoods": {"parcel_filter": lake},
         "preview_land_tables": {"tables": {"lot": {"unit": "Lot"}},
                                 "edits": [{"neighborhood": B, "table": "lot", "rate": 9}]},
@@ -237,6 +238,7 @@ def test_official_sdk_client_conformance(qapp, state, window):
         "set_land_tables": {"rationale": "Conformance", "session": 1, "tables": {"lot": {"unit": "Lot"}},
                             "edits": [{"neighborhood": B, "table": "lot", "rate": 11},
                                       {"neighborhood": A, "table": None}]},
+        "flag_sales": {"flag": "disqualified", "sales": [0, 1], "rationale": "Conformance", "session": 1},
         "apply_land_table_to_children": {"neighborhood": 0, "rationale": "Conformance", "session": 1},
         "undo_own_action": {"session": 1},
     }
@@ -253,7 +255,7 @@ def test_official_sdk_client_conformance(qapp, state, window):
             return hello, names, results, refused
 
     hello, names, results, refused = in_thread(qapp, lambda: asyncio.run(client()))
-    assert hello.server_info.name == "land-painter" and len(names) == 28
+    assert hello.server_info.name == "land-painter" and len(names) == 30
     for name, result in results.items():
         assert not result.is_error and "revision" in result.structured_content, name
         assert result.structured_content["session"] == 1, name
@@ -730,3 +732,31 @@ def test_a_batch_lands_in_the_window_as_one_undo(qapp, state, window, session):
     window.undo()  # one Ctrl+Z
     assert session.neighborhoods.neighborhoods[A].table == lake_table(session)
     assert session.neighborhoods.neighborhoods[B].table is None and window.land_panel.draft == lake_table(session)
+
+
+def test_a_model_flags_sales_in_the_window(qapp, state, window, session):
+    from land_painter.sales import DISQUALIFIED
+
+    full_access(state)
+    in_thread(qapp, lambda: rpc(state, "initialize", {"clientInfo": {"name": "Test Model"}}))
+    window._select(A)
+    banner = window.banner.text()
+    result = call_tool(qapp, state, "flag_sales", flag="disqualified", neighborhood=A, type="vacant",
+                       date_to="2024-06-30", rationale="Before the reassessment")
+    assert result["isError"] is False
+    changed = result["structuredContent"]["changed"]
+    assert changed > 0 and int((session.sale_flags == DISQUALIFIED).sum()) == changed
+    # The same refresh as the user's own flagging: the banner's ratio study moves, and it is theirs to undo.
+    assert window.banner.text() != banner
+    assert window.undo_action.text() == "Undo Flag Sales (Test Model)"
+    message = window.statusBar().currentMessage()
+    assert message.startswith(f"Test Model disqualified {changed} sales: Before the reassessment")
+
+    undone = call_tool(qapp, state, "undo_own_action")["structuredContent"]
+    assert undone["sales"] == changed and not session.sale_flags.any()
+    assert window.banner.text() == banner
+    assert window.statusBar().currentMessage() == "Test Model undid its own Flag Sales"
+
+    # The user's own flagging takes the same path and is not announced as a model's.
+    window._flag_sales(np.array([0]), DISQUALIFIED)
+    assert window.undo_action.text() == "Undo Flag Sales" and session.sale_flags[0] == DISQUALIFIED

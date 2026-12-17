@@ -6,6 +6,7 @@ name-based suggestions, and every one is shown to the user to confirm.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
@@ -43,6 +44,7 @@ from ..data.config import (
     CHARACTERISTIC_KINDS,
     DEFAULT_UNITS,
     DEPRECIATED_COST,
+    FIELD_CATEGORIES,
     FILL_MEDIAN,
     FILL_NONE,
     FILL_VALUE,
@@ -58,6 +60,7 @@ from ..data.config import (
     SALE_DATE,
     SALE_PRICE,
     SALE_VACANT,
+    UNKNOWN,
     Cleaning,
     ColumnRef,
     FileSpec,
@@ -77,9 +80,11 @@ from ..data.review import (
     Prepared,
     clean_numeric,
     distinct_values,
+    guess_field_categories,
     numeric_stats,
     prepare,
     profile_characteristics,
+    vacant_parcel_keys,
 )
 from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect, read_columns
 from ..format import number
@@ -90,6 +95,13 @@ NONE_LABEL = "(none)"
 ROLE_LABELS = {ROLE_PARCELS: "Parcel geometry", ROLE_SALES: "Sales", ROLE_ATTRIBUTES: "Parcel attributes"}
 KIND_LABELS = {"continuous": "Continuous", "categorical": "Categorical", "boolean": "Yes/No",
                "date": "Date", "unused": "Not used"}
+CATEGORY_LABELS = {"land": "Land", "building": "Building", "other": "Other (not a parcel attribute)",
+                   "unknown": "Unknown"}
+CATEGORY_TIP = ("What the column describes. Building and Other columns are left out when fields are ranked as "
+                "reasons to adjust land,\nand are listed last where a filter's field is chosen. Unknown costs "
+                "nothing: the column is still offered.\nWhere this is filled in already it is a guess (a column "
+                "empty on vacant parcels is probably about buildings): correct it freely, now or later\nunder "
+                "File → Data Sources.")
 RULE_LABELS = {"zero": "Zero values", "negative": "Negative values", "placeholder": "Placeholder values",
                "outlier": "Outliers"}
 SEVERITY_COLORS = {ERROR: RED, WARNING: AMBER, INFO: GREEN}
@@ -99,12 +111,26 @@ def _name(path: str) -> str:
     return Path(path).name
 
 
-CHARACTERISTIC_COLUMNS = ["Column", "File", "Stored as", "Distinct", "Missing", "Use as", "Why review"]
+CHARACTERISTIC_COLUMNS = ["Column", "File", "Stored as", "Distinct", "Missing", "Use as", "Describes", "Why review"]
+REVIEW_COLUMN = len(CHARACTERISTIC_COLUMNS) - 1
 
 
-def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kinds: dict[str, str]) -> None:
-    """Fill ``table`` (CHARACTERISTIC_COLUMNS) with one row per profiled column and a "Use as"
-    choice that writes into ``kinds`` (keyed "path::column"; unset keys get the suggestion)."""
+def category_combo(categories: dict[str, str], key: str) -> QComboBox:
+    """A choice of what a field describes that writes into ``categories`` (unset keys are unknown)."""
+    combo = QComboBox()
+    for category in FIELD_CATEGORIES:
+        combo.addItem(CATEGORY_LABELS[category], category)
+    combo.setCurrentIndex(combo.findData(categories.get(key, UNKNOWN)))
+    combo.setToolTip(CATEGORY_TIP)
+    combo.currentIndexChanged.connect(lambda _, cb=combo: categories.__setitem__(key, cb.currentData()))
+    return combo
+
+
+def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kinds: dict[str, str],
+                         categories: dict[str, str] | None = None) -> None:
+    """Fill ``table`` (CHARACTERISTIC_COLUMNS) with one row per profiled column, a "Use as"
+    choice that writes into ``kinds`` (keyed "path::column"; unset keys get the suggestion), and
+    a "Describes" choice that writes into ``categories``."""
     table.setRowCount(len(profiles))
     for r, p in enumerate(profiles):
         kinds.setdefault(p.config_key, p.suggested)
@@ -118,10 +144,12 @@ def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kin
         combo.currentIndexChanged.connect(
             lambda _, key=p.config_key, cb=combo: kinds.__setitem__(key, cb.currentData()))
         table.setCellWidget(r, 5, combo)
+        if categories is not None:
+            table.setCellWidget(r, 6, category_combo(categories, p.config_key))
         note = QTableWidgetItem(p.review or "")
         if p.review:
             note.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
-        table.setItem(r, 6, note)
+        table.setItem(r, REVIEW_COLUMN, note)
     table.resizeColumnsToContents()
 
 
@@ -598,7 +626,8 @@ class ReviewPage(QWizardPage):
         self.only_review.toggled.connect(self._filter_characteristics)
         characteristics = QWidget()
         c_layout = QVBoxLayout(characteristics)
-        c_layout.addWidget(QLabel("How each parcel characteristic can be used in land table adjustment filters."))
+        c_layout.addWidget(QLabel("How each parcel characteristic can be used in land table adjustment filters, "
+                                  "and what it describes (a guess where filled in; nothing here is required)."))
         c_layout.addWidget(self.only_review)
         c_layout.addWidget(self.characteristics)
 
@@ -615,6 +644,7 @@ class ReviewPage(QWizardPage):
         if self.config is not None:  # keep review choices when returning to this page
             config.cleaning = dict(self.config.cleaning)
             config.characteristic_kinds = dict(self.config.characteristic_kinds)
+            config.field_categories = dict(self.config.field_categories or {})
             if config.sales and self.config.sales and config.sales.date == self.config.sales.date:
                 config.sales.date_format = self.config.sales.date_format
         self.config = config
@@ -626,10 +656,16 @@ class ReviewPage(QWizardPage):
         def work():
             prepared = prepare(config)
             profiles = profile_characteristics(config, infos) if profile else None
-            return prepared, profiles
+            guess = {}
+            if profile:
+                # The kinds the table is about to suggest, so the guess looks at the same columns.
+                suggested = replace(config, characteristic_kinds={
+                    p.config_key: p.suggested for p in profiles} | config.characteristic_kinds)
+                guess = guess_field_categories(suggested, vacant_parcel_keys(prepared.parcels, prepared.sales))
+            return prepared, profiles, guess
 
         try:
-            prepared, profiles = run_with_progress(self, "Analyzing data…", work)
+            prepared, profiles, guess = run_with_progress(self, "Analyzing data…", work)
         except Exception as exc:  # noqa: BLE001 - show any read/convert failure
             QMessageBox.critical(self, "Could not analyze data", str(exc))
             self.prepared = None
@@ -638,6 +674,8 @@ class ReviewPage(QWizardPage):
         self.prepared = prepared
         if profiles is not None:
             self.profiles = profiles
+            # A starting point only: anything the user has already chosen stands.
+            config.field_categories = guess | (config.field_categories or {})
             self._show_characteristics()
         self._show_issues()
         self._show_fields()
@@ -798,7 +836,8 @@ class ReviewPage(QWizardPage):
     # Characteristics ----------------------------------------------------------------------------
 
     def _show_characteristics(self) -> None:
-        show_characteristics(self.characteristics, self.profiles, self.config.characteristic_kinds)
+        show_characteristics(self.characteristics, self.profiles, self.config.characteristic_kinds,
+                             self.config.field_categories)
         self._filter_characteristics()
 
     def _filter_characteristics(self) -> None:

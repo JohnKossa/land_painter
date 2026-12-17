@@ -14,6 +14,7 @@ import numpy as np
 import polars as pl
 
 from .config import (
+    BUILDING,
     CATEGORICAL,
     CONTINUOUS,
     DEPRECIATED_COST,
@@ -21,7 +22,9 @@ from .config import (
     FILL_VALUE,
     FILL_ZERO,
     FLAG,
+    LAND,
     NEIGHBORHOOD,
+    OTHER,
     REPLACEMENT_COST,
     ROLL_BUILDING,
     ROLL_LAND,
@@ -33,6 +36,10 @@ from .config import (
     unit_field,
 )
 from .sources import BOOLEAN, DATE, NUMERIC, TEXT, SourceInfo, read_columns, scan
+
+EMPTY_ON_VACANT = 0.95  # a field this often empty or zero on vacant parcels...
+FILLED_ON_BUILT = 0.5  # ...and filled in on at least this share of built ones is guessed to describe buildings
+MIN_PARCELS_TO_GUESS = 20  # of each, vacant and built, before anything is guessed from the data
 
 ERROR, WARNING, INFO = "error", "warning", "info"
 
@@ -473,3 +480,77 @@ def profile_file(path: str, info: SourceInfo, key: str) -> list[ColumnProfile]:
             profiles.append(ColumnProfile(ColumnRef(path, c), info.columns[c], distinct, missing,
                                           info.n_rows, kind, review))
     return profiles
+
+
+# --- Field categories: a guess to start from ---------------------------------------------------
+
+
+def vacant_parcel_keys(parcels: pl.DataFrame, sales: pl.DataFrame | None) -> pl.Series | None:
+    """Keys of the parcels taken to be vacant, for guessing which fields describe buildings:
+    those with a depreciated cost of zero where cost is mapped, else those with a vacant sale.
+    None when neither says. ``parcels`` has "key" and the mapped fields; ``sales`` "key" and "vacant"."""
+    if DEPRECIATED_COST in parcels.columns:
+        cost = parcels[DEPRECIATED_COST].cast(pl.Float64, strict=False)
+        return parcels.filter(cost == 0)["key"]
+    if sales is not None and sales.height:
+        return sales.filter(pl.col("vacant").fill_null(False))["key"].unique()
+    return None
+
+
+def _empty(column: pl.Series) -> pl.Series:
+    """Where a column says nothing: null, zero, blank, or False."""
+    if column.dtype.is_numeric():
+        return column.is_null() | (column == 0)
+    if column.dtype == pl.Boolean:
+        return column.is_null() | ~column
+    if column.dtype == pl.String:
+        text = column.str.strip_chars()
+        return column.is_null() | text.is_in(["", "0", "0.0"])
+    return column.is_null()
+
+
+def guess_field_categories(config: ImportConfig, vacant_keys: pl.Series | None) -> dict[str, str]:
+    """A category for the characteristics that give themselves away; the rest stay unknown.
+
+    From the mappings: a column also mapped as a unit of measure is land, one mapped as a cost
+    is building, and one mapped as a roll value or the neighborhood code is other. From the
+    data, not from names: a field that is empty or zero on nearly every vacant parcel and
+    filled in on built ones is taken to describe buildings, and that outranks "it is mapped as
+    a unit", since a measure of land is not zero on vacant land. It is a starting point for
+    the user to correct. Beyond the mapped units it never says land, which only someone who
+    knows the data can.
+    """
+    used = {key for key, kind in config.characteristic_kinds.items() if kind != UNUSED}
+    guess: dict[str, str] = {}
+
+    def mapped(refs, category: str) -> None:
+        for ref in refs:
+            if ref is not None and f"{ref.file}::{ref.column}" in used:
+                guess.setdefault(f"{ref.file}::{ref.column}", category)
+
+    mapped(config.units.values(), LAND)
+    mapped([*config.depreciated_cost, *config.replacement_cost], BUILDING)
+    mapped([*config.roll_land_value, *config.roll_building_value, config.neighborhood], OTHER)
+
+    if vacant_keys is None or len(vacant_keys) < MIN_PARCELS_TO_GUESS:
+        return guess
+    for path in config.parcel_level_files():
+        columns = [key.split("::", 1)[1] for key in sorted(used)
+                   if key.split("::", 1)[0] == path and guess.get(key, LAND) == LAND]
+        if not columns:
+            continue
+        key_column = config.key_for(path)
+        raw = read_columns(path, [key_column, *columns])
+        vacant = as_text(raw[key_column]).is_in(vacant_keys.implode())
+        n_vacant = int(vacant.sum())
+        if min(n_vacant, raw.height - n_vacant) < MIN_PARCELS_TO_GUESS:
+            continue
+        for column in columns:
+            if column == key_column:
+                continue
+            empty = _empty(raw[column])
+            on_vacant = float((empty & vacant).sum()) / n_vacant
+            on_built = float((empty & ~vacant).sum()) / (raw.height - n_vacant)
+            if on_vacant >= EMPTY_ON_VACANT and 1 - on_built >= FILLED_ON_BUILT:
+                guess[f"{path}::{column}"] = BUILDING
+    return guess

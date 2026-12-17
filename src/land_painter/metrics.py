@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .data.config import CONTINUOUS, DEPRECIATED_COST, ROLL_LAND
-from .land_table import LOT, FlatRate, LandTable, components, evaluate, excess_quantity
+from .land_table import LOT, FlatRate, LandTable, MarginalRate, components, evaluate, excess_quantity
 from .sales import KNOWN_GOOD, sales_in_scope
 
 # --- Statistics -----------------------------------------------------------------------
@@ -569,6 +569,52 @@ def neighborhood_table(session) -> list[NeighborhoodRow]:
     return rows
 
 
+# --- Sales against the rate model ---------------------------------------------------------------
+# For drawing a neighborhood's sales beside its rate (a flat rate's line, a marginal rate
+# table's curve). The rate model gives a parcel's *base* value, before adjustments, so each
+# sale is brought back to the base value it implies: its market land value with the table's
+# additions taken off and its multipliers divided out. A lake sale under a ×1.3 lake adjustment
+# then sits on the curve if the table is right, not 30% above it.
+
+
+@dataclass
+class BaseValueEvidence:
+    units: np.ndarray  # the sold parcel's quantity of the table's unit
+    value: np.ndarray  # the base value the sale implies
+    vacant: np.ndarray  # True for a vacant sale; improved sales use price − depreciated cost
+    sale: np.ndarray  # sale row of each
+
+
+def base_value_evidence(session, neighborhood: int, table: LandTable) -> BaseValueEvidence:
+    """The usable sales directly in ``neighborhood``, each as (units, implied base value) under
+    ``table``'s unit and adjustments. Left out: sales on parcels without positive units, with a
+    multiplier of 0 or less, and improved sales without a depreciated cost."""
+    dataset = session.dataset
+    none = BaseValueEvidence(np.zeros(0), np.zeros(0), np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64))
+    if dataset.sales is None:
+        return none
+    parcels = np.flatnonzero(session.neighborhoods.assignment == neighborhood)
+    if not len(parcels):
+        return none
+    units = np.full(session.layer.n_parcels, np.nan)
+    multiplier = np.full(session.layer.n_parcels, np.nan)
+    addition = np.full(session.layer.n_parcels, np.nan)
+    units[parcels] = dataset.unit_values(table.unit)[parcels]
+    _, multiplier[parcels], addition[parcels] = components(table, units[parcels], dataset.characteristic, parcels)
+    mask = np.zeros(session.layer.n_parcels, dtype=bool)
+    mask[parcels] = True
+    scope = sales_in_scope(session.sale_flags, dataset.sales, mask)
+    market = np.where(scope.vacant, scope.price, np.nan)
+    if DEPRECIATED_COST in dataset.parcels.columns:
+        market = np.where(scope.vacant, scope.price, scope.price - dataset.float_column(DEPRECIATED_COST)[scope.parcel])
+    parcel = scope.parcel
+    with np.errstate(invalid="ignore", divide="ignore"):
+        value = (market - addition[parcel]) / multiplier[parcel]
+        keep = scope.ok & np.isfinite(value) & (units[parcel] > 0) & (multiplier[parcel] > 0)
+    chosen = np.flatnonzero(keep)
+    return BaseValueEvidence(units[parcel[chosen]], value[chosen], scope.vacant[chosen], chosen)
+
+
 # --- Solving for the rate ---------------------------------------------------------------------
 # The flat rate that puts a neighborhood's median ratio on target, for a given unit and set of
 # adjustments. Solved separately on each market, because they often disagree and which one
@@ -626,9 +672,10 @@ def _solve_rate(slope: np.ndarray, offset: np.ndarray, target: float) -> RateSol
 
 
 def solve_rate(session, neighborhood: int, table: LandTable, target: float = 1.0) -> tuple[RateSolution, RateSolution]:
-    """(on vacant sales, on improved sales): the flat rate that puts the median ratio of the
-    sales directly in ``neighborhood`` at ``target``, with ``table``'s unit and adjustments
-    (its own rate is ignored). Changes nothing."""
+    """(on vacant sales, on improved sales): what puts the median ratio of the sales directly
+    in ``neighborhood`` at ``target``, with ``table``'s unit and adjustments. For a flat rate
+    that is the rate itself (the table's own is ignored). For a marginal rate table it is the
+    factor to scale the curve by: its shape is kept and its level solved. Changes nothing."""
     dataset = session.dataset
     sales = dataset.sales
     if sales is None:
@@ -637,7 +684,8 @@ def solve_rate(session, neighborhood: int, table: LandTable, target: float = 1.0
     parcels = np.flatnonzero(session.neighborhoods.assignment == neighborhood)
     per_rate = np.full(session.layer.n_parcels, np.nan)  # land value per dollar of rate
     fixed = np.full(session.layer.n_parcels, np.nan)  # the additions
-    unit_table = LandTable(table.unit, FlatRate(1.0), table.adjustments)
+    shape = table.rate if isinstance(table.rate, MarginalRate) else FlatRate(1.0)
+    unit_table = LandTable(table.unit, shape, table.adjustments)
     base, multiplier, addition = components(unit_table, dataset.unit_values(table.unit)[parcels],
                                             dataset.characteristic, parcels)
     per_rate[parcels], fixed[parcels] = base * multiplier, addition
@@ -748,9 +796,10 @@ def weighted_line(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[float, f
 
 
 def per_unit_fit(session, parcels: np.ndarray, base_table: LandTable, per: str,
-                 above: float) -> PerUnitFit | str:
+                 above: float, market: str | None = None) -> PerUnitFit | str:
     """Fit a per-unit addition for ``parcels`` (the ones the adjustment matches), or a
-    message explaining why it can't be fitted."""
+    message explaining why it can't be fitted. ``market`` keeps the fit to the vacant sales
+    ("vacant") or the improved ones ("improved"); None pools both."""
     dataset = session.dataset
     sales = dataset.sales
     if sales is None:
@@ -759,32 +808,34 @@ def per_unit_fit(session, parcels: np.ndarray, base_table: LandTable, per: str,
     mask[parcels] = True
     scope = sales_in_scope(session.sale_flags, sales, mask)
 
-    market = np.full(sales.height, np.nan)
-    market[scope.vacant_sales] = scope.price[scope.vacant_sales]
-    if DEPRECIATED_COST in dataset.parcels.columns:
+    value = np.full(sales.height, np.nan)  # each sale's market land value
+    if market != "improved":
+        value[scope.vacant_sales] = scope.price[scope.vacant_sales]
+    if market != "vacant" and DEPRECIATED_COST in dataset.parcels.columns:
         cost = dataset.float_column(DEPRECIATED_COST)
         improved = scope.improved_sales
-        market[improved] = scope.price[improved] - cost[scope.parcel[improved]]
+        value[improved] = scope.price[improved] - cost[scope.parcel[improved]]
 
     table_land = np.full(session.layer.n_parcels, np.nan)
     units = dataset.unit_values(base_table.unit)[parcels]
     table_land[parcels] = evaluate(base_table, units, dataset.characteristic, parcels)
     tland = table_land[scope.parcel]
 
-    use = np.flatnonzero(np.isfinite(market) & np.isfinite(tland))
+    use = np.flatnonzero(np.isfinite(value) & np.isfinite(tland))
     if len(use) < SIGNAL_MIN_SALES:
-        return (f"Need at least {SIGNAL_MIN_SALES} usable sales on the matched parcels "
+        kind = f"{market} " if market else ""
+        return (f"Need at least {SIGNAL_MIN_SALES} usable {kind}sales on the matched parcels "
                 f"(found {len(use)}).")
     sold = scope.parcel[use]
     x = excess_quantity(dataset.characteristic(per)[sold], above)
-    y = market[use] - tland[use]
+    y = value[use] - tland[use]
     known_good = session.sale_flags[use] == KNOWN_GOOD
     w = np.where(known_good, KNOWN_GOOD_WEIGHT, 1.0)
     line = weighted_line(x, y, w)
     if line is None:
         return "The matched sales all count the same quantity, so there's no slope to fit."
     slope, intercept, r2 = line
-    return PerUnitFit(slope, intercept, r2, len(use), int(known_good.sum()), float(np.median(market[use])))
+    return PerUnitFit(slope, intercept, r2, len(use), int(known_good.sum()), float(np.median(value[use])))
 
 
 # --- Flat addition and multiplier guesses ---------------------------------------------------
@@ -804,12 +855,24 @@ class AdditionGuess:
 
 
 @dataclass
+class MarketMultiplier:
+    """The multiplier one market's sales support for the matched parcels."""
+    amount: float | None  # None when this market has nothing to say (see ``problem``)
+    market_per_unit: float | None  # median market land value per unit on the matched sales
+    n: int  # sales it rests on
+    ratio_before: float | None = None  # the matched sales' median land ÷ market under the base table
+    ratio_after: float | None = None  # and with this multiplier applied
+    problem: str | None = None
+
+
+@dataclass
 class MultiplierGuess:
-    """The matched parcels' per-unit table value calibrated to their market per-unit value."""
-    amount: float
+    """The matched parcels' per-unit table value calibrated to their market per-unit value,
+    once for each market. They are not blended: the two often disagree, the blend would depend
+    on how many of each happened to sell, and which to follow is the appraiser's call."""
     table_per_unit: float  # median, under the base table
-    market_per_unit: float  # median of vacant price per unit and improved land residuals per unit
-    n: int  # sale observations
+    vacant: MarketMultiplier  # market = sale price
+    improved: MarketMultiplier  # market = sale price − depreciated cost
 
 
 def guess_addition(session, parcels: np.ndarray, base_table: LandTable,
@@ -828,23 +891,54 @@ def guess_multiplier(session, parcels: np.ndarray, base_table: LandTable,
                      matched: np.ndarray) -> MultiplierGuess | str:
     dataset = session.dataset
     units = dataset.unit_values(base_table.unit)[parcels]
-    land = evaluate(base_table, units, dataset.characteristic, parcels)
+    base, multiplier, addition = components(base_table, units, dataset.characteristic, parcels)
+    land = base * multiplier + addition
     table_ok = matched & ~np.isnan(land) & (units > 0)
     if not table_ok.any():
         return "No matched parcels with a land value and positive units."
     table_pu = float(np.median(land[table_ok] / units[table_ok]))
     if table_pu == 0:
         return "Matched parcels' per-unit table value is $0 — can't compute a multiplier."
-    mask = np.zeros(session.layer.n_parcels, dtype=bool)
-    mask[parcels[matched]] = True
-    market = per_unit_land_evidence(session, mask, base_table.unit)
-    market = market[np.isfinite(market)]
-    if not len(market):
-        return "No usable sales on the matched parcels to calibrate against."
-    market_pu = float(np.median(market))
-    if market_pu <= 0:
-        return "Market evidence gives a non-positive per-unit value — can't form a multiplier."
-    return MultiplierGuess(market_pu / table_pu, table_pu, market_pu, len(market))
+    sales = dataset.sales
+    if sales is None:
+        none = MarketMultiplier(None, None, 0, problem="This session has no sales.")
+        return MultiplierGuess(table_pu, none, none)
+
+    n = session.layer.n_parcels
+    size, scaled, fixed = np.full(n, np.nan), np.full(n, np.nan), np.full(n, np.nan)
+    chosen = parcels[matched]
+    size[chosen], scaled[chosen], fixed[chosen] = units[matched], (base * multiplier)[matched], addition[matched]
+    mask = np.zeros(n, dtype=bool)
+    mask[chosen] = True
+    scope = sales_in_scope(session.sale_flags, sales, mask)
+
+    def market(sold: np.ndarray, value: np.ndarray, name: str) -> MarketMultiplier:
+        parcel = scope.parcel[sold]
+        with np.errstate(invalid="ignore"):
+            ok = (size[parcel] > 0) & np.isfinite(value)
+        if not ok.any():
+            return MarketMultiplier(None, None, 0, problem=f"No usable {name} sales on the matched parcels.")
+        market_pu = float(np.median(value[ok] / size[parcel][ok]))
+        if market_pu <= 0:
+            return MarketMultiplier(None, market_pu, int(ok.sum()),
+                                    problem=f"The {name} sales give a per-unit value of $0 or less.")
+        amount = market_pu / table_pu
+        with np.errstate(invalid="ignore", divide="ignore"):
+            priced = ok & (value > 0) & np.isfinite(scaled[parcel])
+            before = (scaled[parcel] + fixed[parcel])[priced] / value[priced]
+            after = (scaled[parcel] * amount + fixed[parcel])[priced] / value[priced]
+        return MarketMultiplier(amount, market_pu, int(ok.sum()),
+                                float(np.median(before)) if len(before) else None,
+                                float(np.median(after)) if len(after) else None)
+
+    vacant = scope.vacant_sales
+    on_vacant = market(vacant, scope.price[vacant], "vacant")
+    if DEPRECIATED_COST not in dataset.parcels.columns:
+        return MultiplierGuess(table_pu, on_vacant, MarketMultiplier(
+            None, None, 0, problem="No depreciated cost is mapped, so improved sales have no market land value."))
+    improved = scope.improved_sales
+    cost = dataset.float_column(DEPRECIATED_COST)[scope.parcel[improved]]
+    return MultiplierGuess(table_pu, on_vacant, market(improved, scope.price[improved] - cost, "improved"))
 
 
 # --- Ranking candidate adjustment fields -----------------------------------------------
@@ -855,6 +949,27 @@ def guess_multiplier(session, parcels: np.ndarray, base_table: LandTable,
 # user still chooses the filter and amount.
 
 SIGNAL_MIN_SALES = 3  # fewest residual observations before a field is ranked at all
+SIGNAL_MIN_CATEGORY = 3  # sales a category needs before it counts in a categorical field's ranking
+DUPLICATE_RHO = 0.98  # numeric fields that track each other this closely are one candidate, not two
+VACANT, IMPROVED = "vacant", "improved"
+
+
+@dataclass
+class MarketSignal:
+    """How strongly a field tracks the residuals of one market's sales."""
+    strength: float     # |Spearman ρ| (continuous) or ε² (categorical), both 0..1
+    direction: int      # +1/-1: table over-/under-values as the field rises; 0 for categorical
+    n: int              # residual observations used
+
+
+@dataclass
+class Where:
+    """Where a field's effect is largest, to say what a filter on it might be."""
+    category: str | None  # a categorical field: the value that stands furthest from the rest
+    cut: float | None     # a continuous field: the effect is between the sales above this and those at or below
+    ratio: float          # median land value ÷ market land value in that group (the category, or above the cut)
+    rest_ratio: float     # and among the rest
+    n: int                # sales in that group
 
 
 @dataclass
@@ -862,9 +977,14 @@ class ResidualSignal:
     field: str          # characteristic key ("path::column")
     label: str
     kind: str           # CONTINUOUS / CATEGORICAL / FLAG
-    strength: float     # |Spearman ρ| (continuous) or ε² (categorical), both 0..1
-    direction: int      # +1/-1: table over-/under-values as the field rises; 0 for categorical
-    n: int              # residual observations used
+    strength: float     # in the market the ranking is sorted by (``basis``)
+    direction: int
+    n: int
+    basis: str = VACANT  # VACANT, or IMPROVED when the neighborhood has too few vacant sales to rank on
+    vacant: MarketSignal | None = None    # None where that market has too few sales for this field
+    improved: MarketSignal | None = None
+    where: Where | None = None
+    also: list[str] = field(default_factory=list)  # labels of near-identical fields folded into this one
 
 
 def _rank(a: np.ndarray) -> np.ndarray:
@@ -898,13 +1018,89 @@ def _kruskal_epsilon2(labels: np.ndarray, y: np.ndarray) -> float | None:
     return max(0.0, h / (n - 1))
 
 
-def residual_signal(session, parcels: np.ndarray, table: LandTable | None) -> list[ResidualSignal]:
+def _usable(values: np.ndarray, kind: str) -> tuple[np.ndarray, np.ndarray]:
+    """(which sales count for this field, their values): numeric values that are present, or
+    categories with at least SIGNAL_MIN_CATEGORY sales (a category with a sale or two would
+    score high by construction)."""
+    if kind == CONTINUOUS:
+        numbers = values.astype(float)
+        ok = ~np.isnan(numbers)
+        return ok, numbers[ok]
+    present = np.array([v is not None for v in values], dtype=bool)
+    text = values[present].astype(str)
+    names, counts = np.unique(text, return_counts=True) if len(text) else (np.zeros(0), np.zeros(0))
+    kept = np.isin(text, names[counts >= SIGNAL_MIN_CATEGORY])
+    ok = present.copy()
+    ok[present] = kept
+    return ok, text[kept]
+
+
+def _measure(values: np.ndarray, residual: np.ndarray, kind: str) -> MarketSignal | None:
+    ok, used = _usable(values, kind)
+    if int(ok.sum()) < SIGNAL_MIN_SALES:
+        return None
+    if kind == CONTINUOUS:
+        rho = _spearman(used, residual[ok])
+        return None if rho is None else MarketSignal(abs(rho), int(np.sign(rho)), int(ok.sum()))
+    eps2 = _kruskal_epsilon2(used, residual[ok])
+    return None if eps2 is None else MarketSignal(eps2, 0, int(ok.sum()))
+
+
+def _where(values: np.ndarray, residual: np.ndarray, kind: str) -> Where | None:
+    """The category furthest from the rest, or the cut (a quartile of the field) across which
+    the residuals differ most. Residuals are ln(table ÷ market), so medians are given as ratios."""
+    ok, used = _usable(values, kind)
+    res = residual[ok]
+    best, widest = None, 0.0
+    if kind == CONTINUOUS:
+        for cut in np.unique(np.percentile(used, [25, 50, 75])):
+            above = used > cut
+            if min(int(above.sum()), int((~above).sum())) < SIGNAL_MIN_CATEGORY:
+                continue
+            high, low = float(np.median(res[above])), float(np.median(res[~above]))
+            if abs(high - low) > widest:
+                best, widest = Where(None, float(cut), float(np.exp(high)), float(np.exp(low)), int(above.sum())), \
+                    abs(high - low)
+        return best
+    for name in np.unique(used):
+        inside = used == name
+        if inside.all():
+            continue
+        own, rest = float(np.median(res[inside])), float(np.median(res[~inside]))
+        if abs(own - rest) > widest:
+            best, widest = Where(str(name), None, float(np.exp(own)), float(np.exp(rest)), int(inside.sum())), \
+                abs(own - rest)
+    return best
+
+
+def describe_where(signal: ResidualSignal) -> str:
+    """Where a ranked field's effect is largest, in words: "LAKE: under-valued (median ratio
+    0.82, against 1.01 for the rest; 10 sales)"."""
+    where = signal.where
+    if where is None:
+        return ""
+    side = "over-valued" if where.ratio > where.rest_ratio else "under-valued"
+    if where.category is not None:
+        return (f"{where.category}: {side} (median ratio {where.ratio:.2f}, against {where.rest_ratio:.2f} for the "
+                f"rest; {where.n:,} sales)")
+    return (f"above {where.cut:,.6g}: {side} (median ratio {where.ratio:.2f}, against {where.rest_ratio:.2f} at or "
+            f"below; {where.n:,} sales)")
+
+
+def residual_signal(session, parcels: np.ndarray, table: LandTable | None,
+                    exclude: frozenset[str] = frozenset()) -> list[ResidualSignal]:
     """Rank candidate fields by how strongly each tracks ``table``'s residuals on the sales.
 
-    Residual is ln(table land value / market land value) per usable sale on ``parcels``
-    (market = vacant price, or improved price − depreciated cost). Returns the fields with
-    a defined statistic, strongest first. Empty when there's no table, no sales, or too few
-    residual observations.
+    Residual is ln(table land value / market land value) per usable sale on ``parcels``. The
+    two markets are measured apart: vacant sales (market = price) and improved sales (market =
+    price − depreciated cost). Pooled, any field that is empty on vacant land would separate
+    the two kinds of sale and rank first, which says nothing about land. Each field gets a
+    strength in each market; the list is sorted by the vacant one, or by the improved one when
+    the neighborhood has fewer than MIN_SALES vacant sales to rank on (``basis`` says which).
+
+    Each row also says where the effect is largest (``where``), and near-identical numeric
+    fields are folded into the strongest of them (``also``). ``exclude`` drops fields by key.
+    Empty when there's no table, no sales, or too few residual observations.
     """
     dataset = session.dataset
     sales = dataset.sales
@@ -918,39 +1114,103 @@ def residual_signal(session, parcels: np.ndarray, table: LandTable | None) -> li
     units = dataset.unit_values(table.unit)[parcels]
     table_land[parcels] = evaluate(table, units, dataset.characteristic, parcels)
 
-    market = np.full(sales.height, np.nan)
-    market[scope.vacant_sales] = scope.price[scope.vacant_sales]
-    if DEPRECIATED_COST in dataset.parcels.columns:
-        cost = dataset.float_column(DEPRECIATED_COST)
-        improved = scope.improved_sales
-        market[improved] = scope.price[improved] - cost[scope.parcel[improved]]
+    def residuals(chosen: np.ndarray, market: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        tland = table_land[scope.parcel[chosen]]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ok = (market > 0) & (tland > 0)
+        return scope.parcel[chosen][ok], np.log(tland[ok] / market[ok])
 
-    tland = table_land[scope.parcel]
-    with np.errstate(invalid="ignore", divide="ignore"):
-        usable = (market > 0) & (tland > 0)
-    residual = np.log(tland[usable] / market[usable])
-    sold = scope.parcel[usable]
+    vacant = scope.vacant_sales
+    markets = {VACANT: residuals(vacant, scope.price[vacant]), IMPROVED: (np.zeros(0, dtype=np.int64), np.zeros(0))}
+    if DEPRECIATED_COST in dataset.parcels.columns:
+        improved = scope.improved_sales
+        cost = dataset.float_column(DEPRECIATED_COST)[scope.parcel[improved]]
+        markets[IMPROVED] = residuals(improved, scope.price[improved] - cost)
+    return _rank_fields(dataset, markets, exclude)
+
+
+def _rank_fields(dataset, markets: dict[str, tuple[np.ndarray, np.ndarray]],
+                 exclude: frozenset[str]) -> list[ResidualSignal]:
+    """Rank the filter fields against each market's (sold parcel, residual) pairs."""
+    basis = VACANT if len(markets[VACANT][1]) >= MIN_SALES or len(markets[IMPROVED][1]) < SIGNAL_MIN_SALES \
+        else IMPROVED
+    sold, residual = markets[basis]
     if len(residual) < SIGNAL_MIN_SALES:
         return []
 
     signals: list[ResidualSignal] = []
+    values_of: dict[str, np.ndarray] = {}
     for key, label, kind in dataset.filter_fields():
-        values = dataset.characteristic(key)[sold]
-        if kind == CONTINUOUS:
-            ok = ~np.isnan(values.astype(float))
-            if int(ok.sum()) < SIGNAL_MIN_SALES:
-                continue
-            rho = _spearman(values[ok].astype(float), residual[ok])
-            if rho is None:
-                continue
-            signals.append(ResidualSignal(key, label, kind, abs(rho), int(np.sign(rho)), int(ok.sum())))
-        else:  # categorical / yes-no: rank-based group difference
-            present = np.array([v is not None for v in values])
-            if int(present.sum()) < SIGNAL_MIN_SALES:
-                continue
-            eps2 = _kruskal_epsilon2(values[present].astype(str), residual[present])
-            if eps2 is None:
-                continue
-            signals.append(ResidualSignal(key, label, kind, eps2, 0, int(present.sum())))
+        if key in exclude:
+            continue
+        values = dataset.characteristic(key)
+        found = {name: _measure(values[where], res, kind) if len(res) >= SIGNAL_MIN_SALES else None
+                 for name, (where, res) in markets.items()}
+        ranked = found[basis]
+        if ranked is None:
+            continue
+        values_of[key] = values[sold]
+        signals.append(ResidualSignal(key, label, kind, ranked.strength, ranked.direction, ranked.n, basis,
+                                      found[VACANT], found[IMPROVED], _where(values[sold], residual, kind)))
     signals.sort(key=lambda s: s.strength, reverse=True)
-    return signals
+
+    # Fold numeric fields that say the same thing (an area, its GIS twin, its log) into the strongest.
+    kept: list[ResidualSignal] = []
+    for candidate in signals:
+        twin = None
+        if candidate.kind == CONTINUOUS:
+            mine = values_of[candidate.field].astype(float)
+            for other in kept:
+                if other.kind != CONTINUOUS:
+                    continue
+                theirs = values_of[other.field].astype(float)
+                both = ~np.isnan(mine) & ~np.isnan(theirs)
+                rho = _spearman(mine[both], theirs[both]) if int(both.sum()) >= SIGNAL_MIN_SALES else None
+                if rho is not None and abs(rho) >= DUPLICATE_RHO:
+                    twin = other
+                    break
+        if twin is None:
+            kept.append(candidate)
+        else:
+            twin.also.append(candidate.label)
+    return kept
+
+
+def pooled_residual_signal(session, neighborhoods, exclude: frozenset[str] = frozenset()) -> list[ResidualSignal]:
+    """``residual_signal`` over a set of neighborhoods taken together, each under its own
+    applied land table: which fields track the residuals across a region.
+
+    Each neighborhood's level is taken out first (its median residual, in each market), so
+    what is ranked is what explains the differences *within* neighborhoods. Without that, any
+    field that differs between neighborhoods would rank for the neighborhoods being at
+    different levels, which is a rate question and not an adjustment. A neighborhood with a
+    single sale in a market has nothing left once its level is removed, and is left out of it.
+    """
+    dataset = session.dataset
+    sales = dataset.sales
+    chosen = [int(n) for n in neighborhoods]
+    if sales is None or not chosen:
+        return []
+    assignment = session.neighborhoods.assignment
+    scope = sales_in_scope(session.sale_flags, sales, np.isin(assignment, chosen))
+    land = session.land_values
+
+    def residuals(sold: np.ndarray, market: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        parcel = scope.parcel[sold]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ok = (market > 0) & (land[parcel] > 0)
+        parcel, residual = parcel[ok], np.log(land[parcel][ok] / market[ok])
+        keep = np.zeros(len(parcel), dtype=bool)
+        for members in _group(np.arange(len(parcel)), assignment[parcel]).values():
+            if len(members) > 1:
+                residual[members] -= np.median(residual[members])
+                keep[members] = True
+        return parcel[keep], residual[keep]
+
+    vacant = scope.vacant_sales
+    markets = {VACANT: residuals(vacant, scope.price[vacant]), IMPROVED: (np.zeros(0, dtype=np.int64), np.zeros(0))}
+    if DEPRECIATED_COST in dataset.parcels.columns:
+        improved = scope.improved_sales
+        cost = dataset.float_column(DEPRECIATED_COST)[scope.parcel[improved]]
+        markets[IMPROVED] = residuals(improved, scope.price[improved] - cost)
+    return _rank_fields(dataset, markets, exclude)

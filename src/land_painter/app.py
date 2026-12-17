@@ -571,13 +571,36 @@ class MainWindow(SessionFilesMixin, QMainWindow):
                 self._announce(origin, f"applied {name}'s land table to {n:,} child neighborhoods")
         return n
 
+    def flag_sales(self, sales: np.ndarray, flag: int, origin: dict | None = None) -> bool:
+        """Flag sales as one undoable action; False if none of them changed."""
+        if not self.session.set_sale_flags(sales, flag, origin):
+            return False
+        self._flags_changed()
+        if origin is not None:
+            what = {DISQUALIFIED: "disqualified", KNOWN_GOOD: "marked as known good"}.get(flag, "cleared the flag of")
+            n = len(self.session.last_action().sales)
+            self._announce(origin, f"{what} {n:,} sale{'s' if n != 1 else ''}")
+        return True
+
+    def _flags_changed(self) -> None:
+        if self.sales_pane is not None:
+            self.sales_pane.flags_changed()
+            self._sales_changed()
+        self._compare_data_changed()
+        self._refresh_banner()
+        self._refresh_panel_metrics()
+        self._refresh_chrome()
+
     def undo_table_edit(self, origin: dict | None = None):
-        """Undo the latest action, which the caller has checked is a land table edit (so only
-        land values change, not neighborhoods or sale flags). Returns the undone action."""
+        """Undo the latest action, which the caller has checked is a land table edit or a sale
+        flagging (so land values or flags change, not neighborhoods). Returns the undone action."""
         keep_draft = origin is not None and self.land_panel.dirty
         action = self.session.undo()
         if action is not None:
-            self._values_changed(keep_draft)
+            if action.changes_values:
+                self._values_changed(keep_draft)
+            else:
+                self._flags_changed()
             if origin is not None:
                 self._announce(origin, f"undid its own {action.title()}", with_rationale=False)
         return action
@@ -688,13 +711,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self._sales_changed()
 
     def _flag_sales(self, sales: np.ndarray, flag: int) -> None:
-        if self.session.set_sale_flags(sales, flag):
-            self.sales_pane.flags_changed()
-            self._sales_changed()
-            self._compare_data_changed()
-            self._refresh_banner()
-            self._refresh_panel_metrics()
-            self._refresh_chrome()
+        self.flag_sales(sales, flag)
 
     def _highlight_sale(self, sale: int) -> None:
         self.map_controller.highlight_rings(json.dumps(self.layer.parcel_rings(int(self._sale_parcels[sale]))))

@@ -24,7 +24,7 @@ land table draft preview), so its cost stays at tens of milliseconds.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import polars as pl
@@ -54,6 +54,11 @@ class SpatialTest:
     k: int  # neighbors per sale used (K, or fewer for small neighborhoods)
     all_pairs: Autocorrelation
     time_controlled: Autocorrelation  # neighbors within WINDOW_DAYS excluded
+    # Where the clustering is, for saying which part of the map to look at: for each sale in the
+    # test, its row in the sales table, its residual, and the mean residual of its neighbors.
+    sale: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64), compare=False)
+    residual: np.ndarray = field(default_factory=lambda: np.zeros(0), compare=False)
+    lag: np.ndarray = field(default_factory=lambda: np.zeros(0), compare=False)  # NaN for a sale with no neighbors
 
 
 def _neighbors(xy: np.ndarray, parcel: np.ndarray, days: np.ndarray | None, k: int) -> tuple[np.ndarray, np.ndarray]:
@@ -113,8 +118,12 @@ def _test(r: np.ndarray, index: np.ndarray, valid: np.ndarray) -> Autocorrelatio
     return Autocorrelation(int(has.sum()), float(observed), float(null.mean()) if len(null) else None, p)
 
 
-def residual_autocorrelation(session, parcel_mask: np.ndarray) -> SpatialTest:
-    """The test for the parcels in ``parcel_mask`` (one neighborhood) and their sales."""
+def residual_autocorrelation(session, parcel_mask: np.ndarray, by_neighborhood: bool = False) -> SpatialTest:
+    """The test for the parcels in ``parcel_mask`` and their sales: one neighborhood, or, with
+    ``by_neighborhood``, a region of several. Each sale's residual is then taken from its own
+    neighborhood's median, so that neighborhoods sitting at different levels (a rate question)
+    don't count as clustering, while a sale's neighbors can still lie across a boundary: what
+    is left is a pattern in space that the neighborhoods and their tables don't explain."""
     empty = SpatialTest(0, 0, Autocorrelation(0, None, None, None), Autocorrelation(0, None, None, None))
     sales = session.dataset.sales
     if sales is None:
@@ -129,8 +138,12 @@ def residual_autocorrelation(session, parcel_mask: np.ndarray) -> SpatialTest:
         return SpatialTest(len(chosen), 0, empty.all_pairs, empty.time_controlled)
 
     log_ratio = np.log(land[chosen] / price[chosen])
-    r = log_ratio - np.median(log_ratio)
     parcel = sale_parcel[chosen]
+    r = log_ratio - np.median(log_ratio)
+    if by_neighborhood:
+        hood = session.neighborhoods.assignment[parcel]
+        for g in np.unique(hood):
+            r[hood == g] = log_ratio[hood == g] - np.median(log_ratio[hood == g])
     lng_lat = session.layer.parcel_points(parcel)
     # Equirectangular projection: fine for ranking distances within a neighborhood
     xy = np.column_stack([lng_lat[:, 0] * np.cos(np.radians(lng_lat[:, 1].mean())), lng_lat[:, 1]])
@@ -139,6 +152,10 @@ def residual_autocorrelation(session, parcel_mask: np.ndarray) -> SpatialTest:
             if dates.dtype.is_temporal() else None)  # days since epoch, NaN where missing
 
     k = min(K, len(chosen) - 1)
-    all_pairs = _test(r, *_neighbors(xy, parcel, None, k))
+    index, valid = _neighbors(xy, parcel, None, k)
+    all_pairs = _test(r, index, valid)
     timed = _test(r, *_neighbors(xy, parcel, days, k)) if days is not None else Autocorrelation(0, None, None, None)
-    return SpatialTest(len(chosen), k, all_pairs, timed)
+    count = valid.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        lag = np.where(count > 0, (r[index] * valid).sum(axis=1) / count, np.nan)
+    return SpatialTest(len(chosen), k, all_pairs, timed, chosen, r, lag)

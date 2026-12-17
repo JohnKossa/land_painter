@@ -95,6 +95,7 @@ class GroupRow:
     building_ratio: float  # median roll building ÷ depreciated cost
     roll_land_per_unit: float | None  # median
     app_land_per_unit: float | None  # median
+    key: int = -1  # the group's id in ``group_ids`` (a neighborhood index, when grouped by the session's)
 
 
 @dataclass
@@ -181,6 +182,6 @@ def split_check(dataset, app_land: np.ndarray, group_ids: np.ndarray, group_name
             return float(np.median(v)) if len(v) else None
 
         result.groups.append(GroupRow(group_names.get(int(gid), str(gid)), int(in_g.sum()),
-                                      float(np.median(ratio[in_g])), median(roll_pu), median(app_pu)))
+                                      float(np.median(ratio[in_g])), median(roll_pu), median(app_pu), int(gid)))
     result.groups.sort(key=lambda r: r.building_ratio, reverse=True)
     return result

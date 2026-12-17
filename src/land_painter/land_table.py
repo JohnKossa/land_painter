@@ -198,9 +198,100 @@ class FlatRate(RateModel):
     def to_dict(self) -> dict:
         return {"type": self.type, "rate": self.rate}
 
+    def scaled(self, factor: float) -> FlatRate:
+        return FlatRate(self.rate * factor)
+
+
+@dataclass(frozen=True)
+class MarginalRate(RateModel):
+    """A marginal rate table: the size axis is cut at ``breakpoints`` and each stretch has its
+    own rate, applied only to the units that fall in it.
+
+    With breakpoints (10,000, 40,000) and rates (4.00, 1.50, 0.40), the first 10,000 units are
+    worth $4.00 each, the next 30,000 $1.50 each, and every unit beyond 40,000 $0.40. So value
+    rises continuously with size and never jumps at a breakpoint, and there is always one more
+    rate than there are breakpoints. ``intercept`` is a value every parcel starts from (a site
+    value), before any units are counted; like the rest of the base value it is scaled by the
+    table's multipliers.
+
+    No breakpoints is a flat rate (plus the intercept).
+    """
+
+    type: ClassVar[str] = "marginal"
+    rates: tuple[float, ...] = (0.0,)
+    breakpoints: tuple[float, ...] = ()
+    intercept: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rates", tuple(float(r) for r in self.rates))
+        object.__setattr__(self, "breakpoints", tuple(float(b) for b in self.breakpoints))
+        object.__setattr__(self, "intercept", float(self.intercept))
+        if len(self.rates) != len(self.breakpoints) + 1:
+            raise ValueError("A marginal rate table has one more rate than it has breakpoints")
+        edges = (0.0, *self.breakpoints)
+        if any(b <= a for a, b in zip(edges, edges[1:])):
+            raise ValueError("Breakpoints must be above 0 and each larger than the one before")
+
+    def _values_at_breakpoints(self) -> np.ndarray:
+        """The value at 0 and at each breakpoint."""
+        widths = np.diff((0.0, *self.breakpoints))
+        return self.intercept + np.concatenate([[0.0], np.cumsum(np.array(self.rates[:-1]) * widths)])
+
+    def value(self, units: np.ndarray) -> np.ndarray:
+        edges = np.array((0.0, *self.breakpoints))
+        units = np.asarray(units, dtype=float)
+        stretch = np.searchsorted(edges[1:], units, side="right")  # which rate a parcel's last unit is on
+        return self._values_at_breakpoints()[stretch] + np.array(self.rates)[stretch] * (units - edges[stretch])
+
+    def points(self) -> list[tuple[float, float]]:
+        """(size, value) at 0 and at each breakpoint: the corners of the curve, as an editor draws it."""
+        return [(float(x), float(y)) for x, y in zip((0.0, *self.breakpoints), self._values_at_breakpoints())]
+
+    @classmethod
+    def from_points(cls, points: list[tuple[float, float]], last_rate: float) -> MarginalRate:
+        """The table whose curve passes through ``points`` ((size, value), the first at size 0,
+        giving the intercept) and continues beyond the last at ``last_rate``."""
+        if not points or points[0][0] != 0:
+            raise ValueError("The first point must be at size 0")
+        rates = [(y1 - y0) / (x1 - x0) if x1 > x0 else 0.0 for (x0, y0), (x1, y1) in zip(points, points[1:])]
+        return cls((*rates, last_rate), tuple(x for x, _ in points[1:]), points[0][1])
+
+    def with_breakpoint(self, size: float) -> MarginalRate:
+        """A breakpoint added at ``size``, on the curve as it stands: no value changes until the
+        new corner is moved (the stretch it cuts keeps its rate on both sides)."""
+        if size <= 0 or size in self.breakpoints:
+            raise ValueError("A new breakpoint must be above 0 and not at an existing one")
+        position = int(np.searchsorted(self.breakpoints, size))
+        return MarginalRate((*self.rates[:position], self.rates[position], *self.rates[position:]),
+                            (*self.breakpoints[:position], size, *self.breakpoints[position:]), self.intercept)
+
+    def without_breakpoint(self, position: int) -> MarginalRate:
+        """Breakpoint ``position`` removed. The other corners stay where they are, so the two
+        stretches it joined become one straight line between its neighbours; removing the last
+        breakpoint lets the last rate start from the corner before it."""
+        points = self.points()
+        del points[position + 1]  # points[0] is the intercept
+        return MarginalRate.from_points(points, self.rates[-1])
+
+    def scaled(self, factor: float) -> MarginalRate:
+        """The same shape at another level: every rate and the intercept times ``factor``."""
+        return MarginalRate(tuple(r * factor for r in self.rates), self.breakpoints, self.intercept * factor)
+
+    def average_rate(self) -> float:
+        """The one rate that runs from the curve's low point to its last corner: what a flat
+        rate would be for a parcel as large as the last breakpoint (the intercept left out)."""
+        if not self.breakpoints:
+            return self.rates[0]
+        return float(self._values_at_breakpoints()[-1] - self.intercept) / self.breakpoints[-1]
+
+    def to_dict(self) -> dict:
+        return {"type": self.type, "rates": list(self.rates), "breakpoints": list(self.breakpoints),
+                "intercept": self.intercept}
+
 
 RATE_MODELS: dict[str, Callable[[dict], RateModel]] = {
     FlatRate.type: lambda d: FlatRate(d["rate"]),
+    MarginalRate.type: lambda d: MarginalRate(d["rates"], d["breakpoints"], d.get("intercept", 0.0)),
 }
 
 

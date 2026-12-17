@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -36,6 +37,7 @@ from ..data.config import (
     DEFAULT_UNITS,
     ROLE_ATTRIBUTES,
     ROLE_PARCELS,
+    UNKNOWN,
     ColumnRef,
     ImportConfig,
     suggest,
@@ -44,7 +46,16 @@ from ..data.config import (
 from ..data.review import ERROR, ColumnProfile, KeyMatch, match_attribute_keys, profile_file
 from ..data.sources import FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect
 from ..session import Session
-from .upload import CHARACTERISTIC_COLUMNS, KIND_LABELS, ROLE_LABELS, SEVERITY_COLORS, show_characteristics
+from .upload import (
+    CATEGORY_TIP,
+    CHARACTERISTIC_COLUMNS,
+    KIND_LABELS,
+    REVIEW_COLUMN,
+    ROLE_LABELS,
+    SEVERITY_COLORS,
+    category_combo,
+    show_characteristics,
+)
 
 KEEP = "__keep__"
 
@@ -80,6 +91,7 @@ class AddSourceDialog(QDialog):
         self._info = info
         self._base = session.dataset.config
         self._kinds: dict[str, str] = {}
+        self._categories: dict[str, str] = {}
         self._profiles: list[ColumnProfile] = []
         self.match: KeyMatch | None = None
 
@@ -157,10 +169,10 @@ class AddSourceDialog(QDialog):
         self.issues.setVisible(bool(m.issues))
 
         self._profiles = _busy(lambda: profile_file(self._path, self._info, key))
-        self._kinds = {}
-        show_characteristics(self.characteristics, self._profiles, self._kinds)
+        self._kinds, self._categories = {}, {}
+        show_characteristics(self.characteristics, self._profiles, self._kinds, self._categories)
         self.characteristics.hideColumn(1)  # every row is this one file
-        self.characteristics.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.characteristics.horizontalHeader().setSectionResizeMode(REVIEW_COLUMN, QHeaderView.ResizeMode.Stretch)
         for name, combo in self._unit_combos.items():
             self._fill_unit_combo(name, combo)
         self._update_ok()
@@ -217,6 +229,7 @@ class AddSourceDialog(QDialog):
         config = _copy(self._base)
         kinds = {key.split("::", 1)[1]: kind for key, kind in self._kinds.items()}  # keyed path::column
         config.add_attribute_file(self._path, self.key.currentText(), kinds)
+        config.field_categories = (config.field_categories or {}) | self._categories
         for name, column in self.unit_changes().items():
             config.units[name] = ColumnRef(self._path, column)
         return config
@@ -317,10 +330,15 @@ class DataSourcesDialog(QDialog):
             lambda: self.replace.setEnabled(bool(self.table.selectedItems())))
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
+        categories = QPushButton("Field categories…")
+        categories.setToolTip("Say which characteristics describe the land, which the building, and which neither. "
+                              "Takes effect at once:\nit changes what is offered and ranked, not any value.")
+        categories.clicked.connect(self._categories)
 
         buttons = QHBoxLayout()
         buttons.addWidget(add)
         buttons.addWidget(self.replace)
+        buttons.addWidget(categories)
         buttons.addStretch(1)
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
@@ -329,6 +347,13 @@ class DataSourcesDialog(QDialog):
             "file rebuilds the session's data and replays all of your work on top of it."))
         layout.addWidget(self.table, 1)
         layout.addLayout(buttons)
+
+    def _categories(self) -> None:
+        dialog = FieldCategoriesDialog(self._session, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def _inspect(self, title: str) -> tuple[str, SourceInfo] | None:
         path = QFileDialog.getOpenFileName(self, title, "", FILE_FILTER)[0]
@@ -378,3 +403,86 @@ class DataSourcesDialog(QDialog):
             self.config = config
             self.summary = "\n".join([f"Replaced {_name(old)} with {info.name}.", *notes])
             self.accept()
+
+
+# --- What each field describes -----------------------------------------------------------------------
+
+
+class FieldCategoriesDialog(QDialog):
+    """Say what each characteristic describes: land, building, other, or unknown. Accepting
+    stores the choices in the session at once. Nothing is rebuilt or recalculated, because a
+    category changes what is offered and ranked, not any value."""
+
+    COLUMNS = ["Field", "File", "Used as", "Describes"]
+
+    def __init__(self, session: Session, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Field categories")
+        self.resize(720, 560)
+        self._session = session
+        dataset = session.dataset
+        self._fields = dataset.detail_fields()
+        self.categories = {key: dataset.field_category(key) for key, _, _ in self._fields}
+
+        note = QLabel(
+            "What each characteristic describes. Building and Other fields are left out when fields are ranked "
+            "as reasons to adjust land, and are listed last (not hidden) where a filter's field is chosen. "
+            "Nothing here is required, and it can be changed at any time.")
+        note.setWordWrap(True)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter fields…")
+        self.search.textChanged.connect(self._filter)
+        self.table = QTableWidget(len(self._fields), len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setToolTip(CATEGORY_TIP)
+        self._fill()
+
+        guess = QPushButton("Guess the unknown ones")
+        guess.setToolTip("From the data, not from names: a field that is empty or zero on nearly every vacant "
+                         "parcel and filled in on built ones\nis taken to describe buildings. Only fields still "
+                         "Unknown are touched.")
+        guess.clicked.connect(self._guess)
+        self.guessed = QLabel()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        bottom = QHBoxLayout()
+        bottom.addWidget(guess)
+        bottom.addWidget(self.guessed, 1)
+        bottom.addWidget(buttons)
+        layout = QVBoxLayout(self)
+        layout.addWidget(note)
+        layout.addWidget(self.search)
+        layout.addWidget(self.table, 1)
+        layout.addLayout(bottom)
+
+    def _fill(self) -> None:
+        for r, (key, label, kind) in enumerate(self._fields):
+            for c, text in enumerate((label, _name(key.split("::", 1)[0]), KIND_LABELS[kind])):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+            self.table.setCellWidget(r, 3, category_combo(self.categories, key))
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+    def _filter(self, text: str) -> None:
+        text = text.strip().lower()
+        for r, (_, label, _) in enumerate(self._fields):
+            self.table.setRowHidden(r, bool(text) and text not in label.lower())
+
+    def _guess(self) -> None:
+        found = _busy(self._session.guess_field_categories)
+        changed = 0
+        for key, category in found.items():
+            if key in self.categories and self.categories[key] == UNKNOWN:
+                self.categories[key] = category
+                changed += 1
+        self._fill()
+        self._filter(self.search.text())
+        self.guessed.setText(f"{changed:,} field{'s' if changed != 1 else ''} filled in. Check them."
+                             if changed else "Nothing more could be told from the data.")
+
+    def _accept(self) -> None:
+        self._session.set_field_categories(self.categories)
+        self.accept()

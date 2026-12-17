@@ -13,6 +13,7 @@ changed or different parcel file is detected.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -39,6 +40,7 @@ from .actions import (
 )
 from .data.config import ImportConfig
 from .data.dataset import Dataset, build_dataset
+from .data.review import guess_field_categories, vacant_parcel_keys
 from .land_table import Condition, Filter, LandTable, evaluate, split_tables
 from .neighborhoods import ROOT, NeighborhoodModel
 from .sales import sales_fingerprint
@@ -213,8 +215,24 @@ class Session:
         dataset = build_dataset(config)
         journal = Journal.open(path)
         session = cls._replay(dataset, journal)
+        if config.field_categories is None:  # a session from before fields had categories: start from the guess
+            # A guess is a convenience and must never keep a session from opening: if it fails the
+            # fields stay uncategorised (every one unknown), and it is tried again the next time.
+            with contextlib.suppress(Exception):
+                config.field_categories = session.guess_field_categories()
         journal.set("import_config", config.to_json())
         return session
+
+    def guess_field_categories(self) -> dict[str, str]:
+        """The categories the data and the mappings suggest (see ``review.guess_field_categories``)."""
+        dataset = self.dataset
+        return guess_field_categories(dataset.config, vacant_parcel_keys(dataset.parcels, dataset.sales))
+
+    def set_field_categories(self, categories: dict[str, str]) -> None:
+        """Replace the characteristics' categories. Not an action: it changes what is offered
+        and ranked, not any value, so nothing is recalculated and there is nothing to undo."""
+        self.dataset.config.field_categories = dict(categories)
+        self.journal.set("import_config", self.dataset.config.to_json())
 
     def rebuild(self, config: ImportConfig) -> Session:
         """A new session over the same journal with data rebuilt from ``config`` — e.g. with a
@@ -508,13 +526,13 @@ class Session:
                                 emptied, [model.children(e) for e in emptied]))
         return emptied
 
-    def set_sale_flags(self, sales: np.ndarray, flag: int) -> bool:
+    def set_sale_flags(self, sales: np.ndarray, flag: int, origin: dict | None = None) -> bool:
         """Flag the given sales; returns False (recording nothing) if none change."""
         sales = np.asarray(sales, dtype=np.uint32)
         sales = sales[self.sale_flags[sales] != flag]
         if sales.size == 0:
             return False
-        self.do(SetSaleFlags(sales, flag, self.sale_flags[sales].copy()))
+        self.do(SetSaleFlags(sales, flag, self.sale_flags[sales].copy()), origin)
         return True
 
     def import_neighborhoods(self, codes, parent: int = ROOT) -> int:

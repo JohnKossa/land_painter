@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -41,7 +42,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..data.config import CONTINUOUS
+from .. import size_fit
+from ..data.config import BUILDING, CONTINUOUS, OTHER
 from ..format import money
 from ..land_table import (
     ADD,
@@ -54,12 +56,18 @@ from ..land_table import (
     Filter,
     FlatRate,
     LandTable,
+    MarginalRate,
     excess_quantity,
 )
 from ..metrics import (
+    IMPROVED,
     KNOWN_GOOD_WEIGHT,
+    SIGNAL_MIN_SALES,
+    VACANT,
     PerUnitFit,
     ResidualSignal,
+    base_value_evidence,
+    describe_where,
     guess_addition,
     guess_multiplier,
     per_unit_fit,
@@ -67,9 +75,12 @@ from ..metrics import (
     residual_signal,
 )
 from ..session import Session
-from .colors import MUTED
+from .colors import AMBER, MUTED
 from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
+from .rate_curve import TAIL, RateCurve
+
+MAX_BREAKPOINTS = 12
 
 
 def summarize(values: np.ndarray) -> str:
@@ -167,14 +178,17 @@ class ConditionPicker(QWidget):
         super().__init__(parent)
         self._session = session
         self._parcels = parcels
-        self.fields = session.dataset.filter_fields()
+        # Land fields first, then those nobody has categorised; building and other fields last
+        # and marked, not hidden: the assessor may know better than the category does.
+        self.fields = session.dataset.filter_fields_land_first()
         # When embedded as one term of a FilterEditor, the editor shows a single
         # combined count instead, so this picker hides its own.
         self._show_match_count = show_match_count
 
         self.field = QComboBox()
         for key, label, kind in self.fields:
-            self.field.addItem(label, (key, kind))
+            category = session.dataset.field_category(key)
+            self.field.addItem(f"{label}  ({category})" if category in (BUILDING, OTHER) else label, (key, kind))
         self.op = QComboBox()
         self.op.addItems(OPS)
         self.value = QDoubleSpinBox()
@@ -494,30 +508,38 @@ class _CandidatesDialog(QDialog):
     def __init__(self, signals: list[ResidualSignal], parent=None):
         super().__init__(parent)
         self.setWindowTitle("Rank candidate fields")
-        self.resize(500, 440)
+        self.resize(760, 440)
         self.chosen: str | None = None
 
+        basis = signals[0].basis if signals else VACANT
+        sorted_by = "vacant sales" if basis == VACANT else \
+            "improved sales (price less cost), because there are too few vacant sales here to rank on"
         note = QLabel(
             "Fields ranked by how strongly they track where the land table over- or under-values "
-            "against this neighborhood's sales. A hint for what to adjust next — not proof. Watch the "
+            "against this neighborhood's sales. A hint for what to adjust next — not proof. Vacant and "
+            f"improved sales are measured apart, and the list is sorted by the {sorted_by}. Watch the "
             "sale count (n), and note it measures each field on its own, ignoring overlap between them.")
         note.setWordWrap(True)
         note.setStyleSheet(f"color: {MUTED}")
 
-        self.table = QTableWidget(len(signals), 4)
-        self.table.setHorizontalHeaderLabels(["Field", "Signal", "Trend", "Sales (n)"])
+        self.table = QTableWidget(len(signals), 5)
+        self.table.setHorizontalHeaderLabels(["Field", "Vacant", "Improved", "Where the effect is", "Sales (n)"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().setVisible(False)
-        self.table.setToolTip("Signal: |Spearman ρ| for numeric fields, a rank-based group-difference effect "
-                              "(ε²) for categorical ones — both 0–1, higher means a stronger pattern.")
+        self.table.setToolTip("Vacant, Improved: the strength of the pattern in each market's sales. |Spearman ρ| "
+                              "for numeric fields, a rank-based group-difference effect (ε²) for categorical "
+                              "ones — both 0–1, higher is stronger; blank where that market has too few sales.\n"
+                              "Categories with fewer than 3 sales are left out. Numeric fields that track each "
+                              "other almost exactly are shown once.")
         for r, s in enumerate(signals):
-            trend = ("higher → over-valued" if s.direction > 0 else "higher → under-valued") \
-                if s.kind == CONTINUOUS else "varies by group"
-            for c, text in enumerate((s.label, f"{s.strength:.2f}", trend, f"{s.n:,}")):
+            label = s.label + (f"  (also {', '.join(s.also)})" if s.also else "")
+            strengths = ["" if m is None else f"{m.strength:.2f}" for m in (s.vacant, s.improved)]
+            for c, text in enumerate((label, *strengths, describe_where(s), f"{s.n:,}")):
                 item = QTableWidgetItem(text)
                 item.setData(Qt.ItemDataRole.UserRole, s.field)
+                item.setToolTip(text)
                 self.table.setItem(r, c, item)
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -595,12 +617,32 @@ class AdjustmentDialog(QDialog):
                               "- multiply: calibrate the matched parcels' per-unit value to their sales\n"
                               "- fixed amount: align the matched parcels' median with the rest\n"
                               "- per unit: best-fit slope of the table's residual on the counted quantity\n"
-                              f"  (known-good sales weigh {KNOWN_GOOD_WEIGHT:g}x)")
+                              f"  (known-good sales weigh {KNOWN_GOOD_WEIGHT:g}x)\n"
+                              "Where it rests on sales, vacant and improved sales each give their own figure:\n"
+                              "they are often different markets, and which to follow is your call.")
         self.guess.clicked.connect(self._guess)
         self.guess.setEnabled(base_table is not None)
         self.guess_info = QLabel()
         self.guess_info.setWordWrap(True)
         self.guess_info.setStyleSheet(f"color: {MUTED}")
+        # A figure for each market, each with its own Use button; nothing is filled in until one is chosen.
+        self._guesses: dict[str, float | None] = {VACANT: None, IMPROVED: None}
+        self.guess_labels: dict[str, QLabel] = {}
+        self.guess_buttons: dict[str, QPushButton] = {}
+        self.guess_box = QWidget()
+        box_layout = QVBoxLayout(self.guess_box)
+        box_layout.setContentsMargins(0, 0, 0, 0)
+        for market in (VACANT, IMPROVED):
+            label = QLabel()
+            label.setWordWrap(True)
+            button = QPushButton("Use")
+            button.clicked.connect(lambda _checked=False, market=market: self._use_guess(market))
+            row = QHBoxLayout()
+            row.addWidget(label, 1)
+            row.addWidget(button)
+            box_layout.addLayout(row)
+            self.guess_labels[market], self.guess_buttons[market] = label, button
+        self.guess_box.hide()
 
         form = QFormLayout()
         form.addRow("Name:", self.name)
@@ -622,6 +664,7 @@ class AdjustmentDialog(QDialog):
         above_layout.addWidget(self.above, 1)
         form.addRow("", self.above_row)
         form.addRow("", self.per_info)
+        form.addRow("", self.guess_box)
         form.addRow("", self.guess_info)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self._accept)
@@ -662,7 +705,7 @@ class AdjustmentDialog(QDialog):
         per_unit = self.add_per.isChecked()
         for w in (self.per_label, self.per, self.above_row, self.per_info):
             w.setVisible(per_unit)
-        self.guess_info.clear()  # an earlier guess was for another kind
+        self._clear_guess()  # an earlier guess was for another kind
         self._update_per_info()
 
     # --- Per-unit additions ------------------------------------------------------------------
@@ -679,7 +722,7 @@ class AdjustmentDialog(QDialog):
     def _per_changed(self) -> None:
         self.use_above.setText(f"Only count {self._per_name()} above")
         self.above.setEnabled(self.use_above.isChecked())
-        self.guess_info.clear()
+        self._clear_guess()
         self._update_per_info()
 
     def _update_per_info(self) -> None:
@@ -722,13 +765,37 @@ class AdjustmentDialog(QDialog):
     def _condition_changed(self) -> None:
         self._ok.setEnabled(self.filters.complete)
         self.guess.setEnabled(self._base_table is not None and self.filters.complete)
-        self.guess_info.clear()  # any earlier guess no longer matches this condition
+        self._clear_guess()  # any earlier guess no longer matches this condition
         self._update_per_info()
+
+    def _clear_guess(self) -> None:
+        self.guess_info.clear()
+        self.guess_box.hide()
+        self._guesses = {VACANT: None, IMPROVED: None}
+
+    def _show_market_guesses(self, lines: dict[str, tuple[str, float | None, int]]) -> None:
+        """A line and a Use button for each market: (what it says, the amount or None, sales)."""
+        for market, name in ((VACANT, "Vacant sales"), (IMPROVED, "Improved sales")):
+            text, amount, n = lines[market]
+            usable = amount is not None and n >= SIGNAL_MIN_SALES
+            self._guesses[market] = amount if usable else None
+            self.guess_labels[market].setText(f"<b>{name}:</b> {text}")
+            self.guess_labels[market].setEnabled(usable)
+            self.guess_buttons[market].setEnabled(usable)
+        self.guess_box.show()
+        both = all(amount is not None for _, amount, _ in lines.values())
+        self.guess_info.setText("Two markets, two answers. Use the one that represents these parcels."
+                                if both else "")
+
+    def _use_guess(self, market: str) -> None:
+        if self._guesses[market] is not None:
+            self.amount.setValue(self._guesses[market])
 
     def _rank_candidates(self) -> None:
         """Screen every field by how strongly it tracks the table's residuals, and let the
         user jump to the strongest. A pointer to where to look, not an adjustment."""
-        signals = residual_signal(self._session, self._parcels, self._base_table)
+        signals = residual_signal(self._session, self._parcels, self._base_table,
+                                  self._session.dataset.not_land_fields())
         if not signals:
             QMessageBox.information(
                 self, "Rank candidate fields",
@@ -749,15 +816,17 @@ class AdjustmentDialog(QDialog):
         the rest of the neighborhood's (exact, since additions are flat).
 
         Multiplicative: calibrate the matched parcels' per-unit table value to
-        their market per-unit value (vacant price/units and improved land
-        residuals), so the multiplier reflects proportional, size-normalised
-        evidence rather than raw land values.
+        their market per-unit value, so the multiplier reflects proportional,
+        size-normalised evidence rather than raw land values. Once on the vacant
+        sales (price ÷ units) and once on the improved (price less cost, ÷ units).
 
         Per unit: the weighted best-fit slope of the matched sales' dollar
-        residual on the counted quantity (see ``metrics.per_unit_fit``).
+        residual on the counted quantity (see ``metrics.per_unit_fit``), again
+        once for each market.
         """
         if self._base_table is None:
             return
+        self._clear_guess()
         if not self.filters.complete:
             self.guess_info.setText("Finish the condition(s) first.")
             return
@@ -770,20 +839,22 @@ class AdjustmentDialog(QDialog):
             self._guess_addition(matched)
 
     def _guess_per_unit(self, matched: np.ndarray) -> None:
-        fit = per_unit_fit(self._session, self._parcels[matched], self._base_table, self._per_key(),
-                           self._threshold())
-        if not isinstance(fit, PerUnitFit):
-            self.guess_info.setText(fit)
-            return
-        self.amount.setValue(fit.slope)
-        good = f", {fit.n_known_good:,} known good" if fit.n_known_good else ""
-        text = (f"Best-fit slope of the table's residual on {self._per_name()} — "
-                f"{fit.n:,} sales{good} · R² {fit.r2:.2f}")
-        if fit.large_intercept:
-            text += (f"<br>The matched parcels also run about {money(abs(fit.intercept))} "
-                     f"{'low' if fit.intercept > 0 else 'high'} overall, apart from {self._per_name()} — "
-                     "consider a flat adjustment too.")
-        self.guess_info.setText(text)
+        lines = {}
+        for market in (VACANT, IMPROVED):
+            fit = per_unit_fit(self._session, self._parcels[matched], self._base_table, self._per_key(),
+                               self._threshold(), market)
+            if not isinstance(fit, PerUnitFit):
+                lines[market] = (fit, None, 0)
+                continue
+            good = f", {fit.n_known_good:,} known good" if fit.n_known_good else ""
+            text = (f"{money(fit.slope, decimals=2)} per unit of {self._per_name()} — best-fit slope of the "
+                    f"table's residual, {fit.n:,} sales{good} · R² {fit.r2:.2f}")
+            if fit.large_intercept:
+                text += (f"<br>These parcels also run about {money(abs(fit.intercept))} "
+                         f"{'low' if fit.intercept > 0 else 'high'} overall, apart from {self._per_name()} — "
+                         "consider a flat adjustment too.")
+            lines[market] = (text, fit.slope, fit.n)
+        self._show_market_guesses(lines)
 
     def _guess_addition(self, matched: np.ndarray) -> None:
         guess = guess_addition(self._session, self._parcels, self._base_table, matched)
@@ -800,9 +871,20 @@ class AdjustmentDialog(QDialog):
         if isinstance(guess, str):
             self.guess_info.setText(guess)
             return
-        self.amount.setValue(guess.amount)
-        self.guess_info.setText(f"Calibrates to market — table {money(guess.table_per_unit)}/unit → "
-                                f"market {money(guess.market_per_unit)}/unit ({guess.n:,} sale observations)")
+        lines = {}
+        for market, found in ((VACANT, guess.vacant), (IMPROVED, guess.improved)):
+            if found.amount is None:
+                lines[market] = (found.problem or "", None, found.n)
+                continue
+            text = (f"× {found.amount:.3f} — {found.n:,} sale{'s' if found.n != 1 else ''} at "
+                    f"{money(found.market_per_unit, decimals=2)}/unit, against the table's "
+                    f"{money(guess.table_per_unit, decimals=2)}")
+            if found.ratio_before is not None:
+                text += f"<br>Their median ratio: {found.ratio_before:.2f} now, {found.ratio_after:.2f} with it"
+            if found.n < SIGNAL_MIN_SALES:
+                text += f"<br>Too few sales to use (it needs {SIGNAL_MIN_SALES})."
+            lines[market] = (text, found.amount, found.n)
+        self._show_market_guesses(lines)
 
     def _accept(self) -> None:
         self.accept()
@@ -964,10 +1046,19 @@ class LandTablePanel(QWidget):
         rate_row = QHBoxLayout()
         rate_row.addWidget(self.rate, 1)
         rate_row.addWidget(self.per_unit)
+        self.rate_model = QComboBox()
+        self.rate_model.addItem("Flat rate", FlatRate.type)
+        self.rate_model.addItem("Marginal rate", MarginalRate.type)
+        self.rate_model.setItemData(0, "One rate for every unit.", Qt.ItemDataRole.ToolTipRole)
+        self.rate_model.setItemData(1, "A rate for each stretch of size between breakpoints, applied only to the "
+                                       "units in that stretch.\nNot for the Lot unit, where every parcel is 1.",
+                                    Qt.ItemDataRole.ToolTipRole)
         form = QFormLayout()
         form.addRow("Unit of measure:", self.unit)
-        form.addRow("Rate model:", QLabel("Flat rate"))
+        form.addRow("Rate model:", self.rate_model)
         form.addRow("Rate:", rate_row)
+        self._form, self._rate_row = form, form.rowCount() - 1
+        self.curve_box = self._build_curve_box()
 
         self.adjustments = QTableWidget(0, 4)
         self.adjustments.setHorizontalHeaderLabels(["Applies where", "Effect", "Amount", "Parcels"])
@@ -1005,6 +1096,7 @@ class LandTablePanel(QWidget):
         ed_layout = QVBoxLayout(editor)
         ed_layout.setContentsMargins(0, 0, 0, 0)
         ed_layout.addLayout(form)
+        ed_layout.addWidget(self.curve_box)
         ed_layout.addWidget(adj_box, 1)
         ed_layout.addWidget(remove_table, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -1045,6 +1137,7 @@ class LandTablePanel(QWidget):
 
         self.unit.currentIndexChanged.connect(self._edited)
         self.rate.valueChanged.connect(self._edited)
+        self.rate_model.currentIndexChanged.connect(self._model_changed)
         # Inline amount edits update the draft at once but recompute the (costly) preview
         # only once the value settles, so holding an arrow key stays responsive.
         self._preview_timer = QTimer(self)
@@ -1088,20 +1181,46 @@ class LandTablePanel(QWidget):
                                      else f"Apply this land table to all {n_children:,} child neighborhoods")
         self.children_button.setVisible(n_children > 0)
         self.draft = self.applied
+        self.fit_note.hide()  # it described a fit to what was shown before
         self._show_draft()
 
     def _show_draft(self) -> None:
         table = self.draft
         self.pages.setCurrentIndex(0 if table is None else 1)
         if table is not None:
-            for w in (self.unit, self.rate):
-                w.blockSignals(True)
+            self.unit.blockSignals(True)
             self.unit.setCurrentText(table.unit)
-            self.rate.setValue(table.rate.rate)
-            for w in (self.unit, self.rate):
-                w.blockSignals(False)
+            self.unit.blockSignals(False)
+            self._show_rate()
             self._show_adjustments()
         self._update_state()
+
+    def _show_rate(self) -> None:
+        """Put the draft's rate model into the controls: the rate box for a flat rate, the
+        figure and its boxes for a marginal rate table."""
+        rate = self.draft.rate
+        marginal = isinstance(rate, MarginalRate)
+        for w in (self.rate_model, self.rate, self.breakpoints):
+            w.blockSignals(True)
+        self.rate_model.setCurrentIndex(1 if marginal else 0)
+        if marginal:
+            self.breakpoints.setValue(len(rate.breakpoints))
+            self.curve.set_rate(rate)
+        else:
+            self.rate.setValue(rate.rate)
+        for w in (self.rate_model, self.rate, self.breakpoints):
+            w.blockSignals(False)
+        self._form.setRowVisible(self._rate_row, not marginal)
+        self.curve_box.setVisible(marginal)
+        # A curve means nothing where every parcel is 1 lot: each choice rules out the other.
+        self.rate_model.model().item(1).setEnabled(self.draft.unit != LOT)
+        lot = self.unit.findText(LOT)
+        if lot >= 0:
+            self.unit.model().item(lot).setEnabled(not marginal)
+        if marginal:
+            self._refresh_curve_data()
+            self._show_point(self.curve.selected)
+            self._describe_curve()
 
     def _show_adjustments(self) -> None:
         table = self.draft
@@ -1154,8 +1273,253 @@ class LandTablePanel(QWidget):
     def _edited(self) -> None:
         if self.draft is None:
             return
-        self.draft = LandTable(self.unit.currentText(), FlatRate(self.rate.value()), self.draft.adjustments)
+        rate = self.draft.rate if isinstance(self.draft.rate, MarginalRate) else FlatRate(self.rate.value())
+        self.draft = LandTable(self.unit.currentText(), rate, self.draft.adjustments)
+        self._show_rate()  # the unit decides which rate models are on offer, and the figure's size axis
         self._update_state()
+
+    # --- Marginal rate table -------------------------------------------------------------------
+
+    def _build_curve_box(self) -> QWidget:
+        self.curve = RateCurve()
+        self.curve.setToolTip("Sales, each as the base value it implies (the table's adjustments taken out), "
+                              "with the rate curve over them.\nDrag a corner to move a breakpoint; drag the "
+                              "diamond at the right edge to set the last rate.\nThe strip under the axis shows "
+                              "where this neighborhood's parcels fall.")
+        self.breakpoints = QSpinBox()
+        self.breakpoints.setRange(0, MAX_BREAKPOINTS)
+        self.breakpoints.setToolTip("A breakpoint that is added lands on the curve, so nothing changes until you "
+                                    "move it.\nRemoving takes out the selected breakpoint, or the last.")
+        self.show_vacant = QCheckBox("Vacant sales")
+        self.show_improved = QCheckBox("Improved sales")
+        self.show_improved.setToolTip("Sale price less depreciated cost")
+        self.log_size = QCheckBox("Log size")
+        for box in (self.show_vacant, self.show_improved):
+            box.setChecked(True)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Breakpoints:"))
+        top.addWidget(self.breakpoints)
+        top.addStretch()
+        for box in (self.show_vacant, self.show_improved, self.log_size):
+            top.addWidget(box)
+
+        self.point_label = QLabel()
+        self.point_size, self.point_value, self.point_rate = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
+        for spin, decimals, prefix in ((self.point_size, 2, ""), (self.point_value, 2, "$ "),
+                                       (self.point_rate, 4, "$ ")):
+            spin.setRange(0, 1e12)
+            spin.setDecimals(decimals)
+            spin.setPrefix(prefix)
+            spin.setGroupSeparatorShown(True)
+            spin.setKeyboardTracking(False)  # a value takes effect when it is finished, not per keystroke
+            spin.setMinimumWidth(72)  # three in a row must not widen the panel
+        self.point_size.setToolTip("The breakpoint's size")
+        self.point_value.setToolTip("The base value of a parcel of exactly that size")
+        self.point_rate.setToolTip("The rate on the stretch leading up to this point")
+        point = QHBoxLayout()
+        for text, spin in (("Size:", self.point_size), ("Value:", self.point_value), ("Rate:", self.point_rate)):
+            point.addWidget(QLabel(text))
+            point.addWidget(spin, 1)
+
+        self.scale = QDoubleSpinBox()
+        self.scale.setRange(0.01, 100)
+        self.scale.setDecimals(4)
+        self.scale.setSingleStep(0.01)
+        self.scale.setValue(1.0)
+        self.scale.setPrefix("× ")
+        self.scale_button = QPushButton("Scale all rates")
+        self.scale_button.setToolTip("Multiply every rate and the intercept by this factor: the same shape at "
+                                     "another level.")
+        self.scale_button.clicked.connect(self._scale_rates)
+        self.fit_button = QPushButton("Fit curve to…")
+        self.fit_button.setToolTip(
+            "Fit the curve to this neighborhood's evidence, with the number of breakpoints above "
+            f"(at most {size_fit.MAX_BREAKPOINTS}).\nRates in a fitted curve never rise with size, breakpoints "
+            "land on round sizes, and outliers are left out.\nThe adjustments are taken out of the evidence "
+            "first, as they are in the figure.")
+        fit_menu = QMenu(self.fit_button)
+        for market, text in (("vacant", "Vacant sales"), ("improved", "Improved sales (price less cost)"),
+                             ("roll", "The previous roll")):
+            fit_menu.addAction(text, lambda market=market: self._fit_curve(market))
+        self.fit_button.setMenu(fit_menu)
+        level = QHBoxLayout()
+        level.addWidget(self.scale)
+        level.addWidget(self.scale_button)
+        level.addStretch()
+        level.addWidget(self.fit_button)
+        self.fit_note = QLabel()
+        self.fit_note.setWordWrap(True)
+        self.fit_note.setStyleSheet(f"color: {MUTED}")
+        self.fit_note.hide()
+
+        self.curve_note = QLabel()
+        self.curve_note.setWordWrap(True)
+        self.curve_note.setTextFormat(Qt.TextFormat.RichText)
+
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(top)
+        layout.addWidget(self.curve)
+        layout.addWidget(self.point_label)
+        layout.addLayout(point)
+        layout.addWidget(self.curve_note)
+        layout.addLayout(level)
+        layout.addWidget(self.fit_note)
+
+        self.curve.edited.connect(self._curve_edited)
+        self.curve.picked.connect(self._show_point)
+        self.breakpoints.valueChanged.connect(self._breakpoints_changed)
+        self.point_size.valueChanged.connect(self._point_moved)
+        self.point_value.valueChanged.connect(self._point_moved)
+        self.point_rate.valueChanged.connect(self._point_rate_typed)
+        for check in (self.show_vacant, self.show_improved):
+            check.toggled.connect(lambda _on: self.curve.set_markets(self.show_vacant.isChecked(),
+                                                                     self.show_improved.isChecked()))
+        self.log_size.toggled.connect(self.curve.set_log)
+        return box
+
+    def _model_changed(self) -> None:
+        """Flat to marginal starts as one stretch at the flat rate, so no value changes until
+        the curve is edited. Marginal to flat keeps one rate: the one from the curve's low
+        point to its last corner."""
+        if self.draft is None:
+            return
+        marginal = self.rate_model.currentData() == MarginalRate.type
+        rate = self.draft.rate
+        if marginal and isinstance(rate, FlatRate):
+            rate = MarginalRate((rate.rate,))
+            self.curve.select(None)
+        elif not marginal and isinstance(rate, MarginalRate):
+            rate = FlatRate(rate.average_rate())
+        self.draft = LandTable(self.draft.unit, rate, self.draft.adjustments)
+        self._show_rate()
+        self._update_state()
+
+    def _set_curve(self, rate: MarginalRate) -> None:
+        self.draft = LandTable(self.draft.unit, rate, self.draft.adjustments)
+        self._show_rate()
+        self._update_state()
+
+    def _refresh_curve_data(self) -> None:
+        """The figure's sales and parcels, for the draft's unit and adjustments."""
+        evidence = base_value_evidence(self.session, self.neighborhood, self.draft)
+        self.curve.set_sales(evidence.units, evidence.value, evidence.vacant)
+        self.curve.set_parcel_units(self.session.dataset.unit_values(self.draft.unit)[self._parcels])
+
+    def _curve_edited(self) -> None:
+        """A handle was dragged: take the curve as the draft's rate now, and preview after a pause."""
+        self.draft = LandTable(self.draft.unit, self.curve.rate(), self.draft.adjustments)
+        self._show_point(self.curve.selected)
+        self._describe_curve()
+        self.apply_button.setEnabled(self.dirty)
+        self.revert_button.setEnabled(self.dirty)
+        self.children_button.setEnabled(not self.dirty)
+        self._preview_timer.start()
+
+    def _breakpoints_changed(self, count: int) -> None:
+        rate = self.draft.rate
+        chosen = self.curve.selected
+        while len(rate.breakpoints) < count:
+            self.curve.set_rate(rate)  # so the suggestion sees the breakpoints added so far
+            rate = rate.with_breakpoint(self.curve.suggest_breakpoint())
+        while len(rate.breakpoints) > count:
+            last = len(rate.breakpoints) - 1
+            position = chosen - 1 if chosen is not None and 1 <= chosen <= last + 1 else last
+            rate = rate.without_breakpoint(position)
+            chosen = None
+            self.curve.select(None)
+        self._set_curve(rate)
+
+    def _show_point(self, index) -> None:
+        """Put the touched handle's size, value and rate into the boxes, to be typed over."""
+        points = self.curve.points()
+        boxes = (self.point_size, self.point_value, self.point_rate)
+        for box in boxes:
+            box.blockSignals(True)
+        if index is None:
+            self.point_label.setText("Touch a point on the curve to type its size and value.")
+            for box in boxes:
+                box.setEnabled(False)
+        elif index == TAIL:
+            self.point_label.setText("Beyond the last breakpoint: the rate on every unit above it.")
+            self.point_rate.setValue(self.curve.last_rate)
+            for box in boxes:
+                box.setEnabled(box is self.point_rate)
+        else:
+            size, value = points[index]
+            self.point_size.setValue(size)
+            self.point_value.setValue(value)
+            if index == 0:
+                self.point_label.setText("The intercept: the value every parcel starts from, before any units.")
+            else:
+                below = points[index - 1]
+                self.point_label.setText(f"Breakpoint {index} of {len(points) - 1}.")
+                self.point_rate.setValue((value - below[1]) / (size - below[0]))
+            self.point_size.setEnabled(index > 0)
+            self.point_value.setEnabled(True)
+            self.point_rate.setEnabled(index > 0)
+        for box in boxes:
+            box.blockSignals(False)
+
+    def _point_moved(self) -> None:
+        """A size or value was typed: move the point there, as far as its neighbours allow."""
+        index = self.curve.selected
+        if index is None or index == TAIL:
+            return
+        self.curve.move_point(index, self.point_size.value(), self.point_value.value())
+        self._set_curve(self.curve.rate())
+
+    def _point_rate_typed(self) -> None:
+        """A rate was typed: for a breakpoint, its value moves to give the stretch below it that rate."""
+        index = self.curve.selected
+        if index == TAIL:
+            self.curve.set_last_rate(self.point_rate.value())
+        elif index:
+            points = self.curve.points()
+            size, below = points[index][0], points[index - 1]
+            self.curve.move_point(index, size, below[1] + self.point_rate.value() * (size - below[0]))
+        else:
+            return
+        self._set_curve(self.curve.rate())
+
+    def _fit_curve(self, market: str) -> None:
+        """Replace the curve with the one fitted to a market's evidence in this neighborhood,
+        with the draft's adjustments taken out. A draft like any other edit: nothing is applied."""
+        breakpoints = min(self.breakpoints.value(), size_fit.MAX_BREAKPOINTS)
+        fit = size_fit.fit_market(self.session, [self.neighborhood], self.draft.unit, market, breakpoints,
+                                  intercept=self.draft.rate.intercept > 0, table=self.draft)
+        what = {"vacant": "vacant sales", "improved": "improved sales", "roll": "parcels' roll values"}[market]
+        if isinstance(fit, str):
+            self.fit_note.setText(f"No fit to the {what}: {fit}")
+        else:
+            left = f", {fit.left_out:,} left out as outliers" if fit.left_out else ""
+            self.fit_note.setText(
+                f"Fitted to {fit.n:,} {what}{left}. They follow the curve with a COD of {fit.cod:.1f}; one rate "
+                f"of {money(fit.flat_rate, decimals=2)} would give {fit.flat_cod:.1f}.")
+            self._set_curve(fit.rate)
+        self.fit_note.show()
+
+    def _scale_rates(self) -> None:
+        factor = self.scale.value()
+        self.scale.setValue(1.0)
+        if factor != 1.0:
+            self._set_curve(self.draft.rate.scaled(factor))
+
+    def _describe_curve(self) -> None:
+        """The table in words under the figure, and a flag where a rate rises with size."""
+        rate = self.draft.rate
+        edges = [*rate.breakpoints, None]
+        parts = [f"{money(r, decimals=2)} {'to ' + f'{edge:,.0f}' if edge is not None else 'beyond'}"
+                 for r, edge in zip(rate.rates, edges)]
+        text = " · ".join(parts)
+        if rate.intercept:
+            text = f"{money(rate.intercept)} to start, then " + text
+        rising = [edge for edge, low, high in zip(rate.breakpoints, rate.rates, rate.rates[1:]) if high > low]
+        if rising:
+            text += "<br>" + f"<span style='color:{AMBER}'>The rate rises with size after " + \
+                ", ".join(f"{edge:,.0f}" for edge in rising) + ".</span>"
+        self.curve_note.setText(text)
 
     def _amount_edited(self, row: int, value: float) -> None:
         """An inline amount edit: change the draft in place, without rebuilding the table
@@ -1173,6 +1537,8 @@ class LandTablePanel(QWidget):
     def _set_adjustments(self, adjustments: list[Adjustment]) -> None:
         self.draft = LandTable(self.draft.unit, self.draft.rate, tuple(adjustments))
         self._show_adjustments()
+        if isinstance(self.draft.rate, MarginalRate):
+            self._refresh_curve_data()  # the sales are drawn with the adjustments taken out
         self._update_state()
 
     def _create(self) -> None:
@@ -1262,4 +1628,5 @@ class LandTablePanel(QWidget):
 
     def _revert(self) -> None:
         self.draft = self.applied
+        self.fit_note.hide()  # it described a fit to what was shown before
         self._show_draft()

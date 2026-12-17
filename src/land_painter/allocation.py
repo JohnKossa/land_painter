@@ -36,6 +36,10 @@ from .data.config import DEPRECIATED_COST
 from .land_table import Condition, Filter
 from .sales import sales_in_scope
 
+Z95 = 1.96
+MIN_SIDE = 5  # sales needed with the amenity, and without it, before a premium is estimated at all
+WITHIN = (0.75, 1.25)  # an assessed premium this share of the market's is called a match
+
 
 @dataclass
 class Premium:
@@ -48,6 +52,15 @@ class Premium:
     @property
     def t(self) -> float:
         return self.beta / self.se if self.se > 0 else float("inf")
+
+    @property
+    def low(self) -> float:
+        """The low end of the 95% range, as a share (like ``percent``)."""
+        return float(np.expm1(self.beta - Z95 * self.se))
+
+    @property
+    def high(self) -> float:
+        return float(np.expm1(self.beta + Z95 * self.se))
 
 
 @dataclass
@@ -73,6 +86,20 @@ class AmenityCheck:
         if self.land is None:
             return None
         return self.land.dollars + (self.building.dollars if self.building else 0.0)
+
+    @property
+    def market_distinguishable(self) -> bool | None:
+        """Whether the market premium's 95% range excludes 0; None without an estimate."""
+        return None if self.market is None else abs(self.market.t) >= Z95
+
+    @property
+    def assessed_over_market(self) -> float | None:
+        """The assessed premium as a share of the market's. None when the market premium can't
+        be told from zero: a ratio to a number that may be nothing means nothing."""
+        assessed = self.assessed_dollars
+        if assessed is None or not self.market_distinguishable or self.market.dollars == 0:
+            return None
+        return assessed / self.market.dollars
 
     @property
     def building_share(self) -> float | None:
@@ -160,6 +187,13 @@ def amenity_allocation(session, condition: Condition | Filter, parcel_mask: np.n
     if result.n_amenity == result.n_sales:
         result.problem = "Every usable improved sale has the amenity, so there's nothing to compare against."
         return result
+    without = result.n_sales - result.n_amenity
+    if min(result.n_amenity, without) < MIN_SIDE:
+        side = f"have the amenity ({result.n_amenity})" if result.n_amenity < MIN_SIDE else f"lack it ({without})"
+        result.problem = (f"Too few of the {result.n_sales:,} improved sales {side} to estimate a premium: it needs "
+                          f"{MIN_SIDE} with and {MIN_SIDE} without. Use more sales, or leave the adjustment as it "
+                          "is; don't tune it to these sales.")
+        return result
 
     columns = [amenity]
     for label, values in controls.items():
@@ -185,3 +219,24 @@ def amenity_allocation(session, condition: Condition | Filter, parcel_mask: np.n
     if has_cost:
         result.building = _premium(cost[p], X, groups, n_groups)
     return result
+
+
+def verdict(check: AmenityCheck) -> str:
+    """What to take from a check, in a sentence or two: the first thing to read, before any of
+    its numbers. The same words in the app's dialog and in a model's result."""
+    if check.problem is not None:
+        return f"No estimate. {check.problem}"
+    market = check.market
+    if not check.market_distinguishable:
+        return (f"The market premium can't be told from zero on these sales (somewhere from {market.low:+.0%} to "
+                f"{market.high:+.0%}). Don't tune the adjustment to it, and don't rely on the point estimates.")
+    text = f"Buyers pay about {market.percent:+.0%} for it ({market.low:+.0%} to {market.high:+.0%})."
+    share = check.assessed_over_market
+    if share is not None:
+        text += f" The assessment books {share:.0%} of that premium"
+        text += "." if WITHIN[0] <= share <= WITHIN[1] else f" (outside {WITHIN[0]:.0%}–{WITHIN[1]:.0%})."
+    building = check.building_share
+    if building is not None and building > 0.5:
+        text += (f" {building:.0%} of the assessed premium sits in the building value, where the land table can't "
+                 "reach it.")
+    return text

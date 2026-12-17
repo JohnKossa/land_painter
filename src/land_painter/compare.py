@@ -123,12 +123,13 @@ def parcel_values(session, attr: Attribute) -> np.ndarray:
     raise KeyError(key)
 
 
-def sale_values(session, attr: Attribute) -> tuple[np.ndarray, np.ndarray]:
-    """(sale indices, values) for the usable sales; parcel attributes are read off each sale's parcel."""
+def sale_values(session, attr: Attribute, vacant_only: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """(sale indices, values) for the usable sales (the vacant ones only, on request); parcel
+    attributes are read off each sale's parcel."""
     scope = sales_in_scope(session.sale_flags, session.dataset.sales)  # county-wide
     parcel, price = scope.parcel, scope.price
     ok = scope.ok
-    if attr.key == "sale_ratio":
+    if attr.key == "sale_ratio" or vacant_only:
         ok = ok & scope.vacant
     index = np.flatnonzero(ok)
     p, pr = parcel[index], price[index]
@@ -220,14 +221,15 @@ class Group:
         return len(self.values) - len(self.present)
 
 
-def build_groups(session, attr: Attribute, selections: list[Selection], population: str) -> list[Group]:
+def build_groups(session, attr: Attribute, selections: list[Selection], population: str,
+                 vacant_only: bool = False) -> list[Group]:
     """One group per selection (two in BOTH mode: its parcels, then its sales)."""
     groups = []
     need_parcels = population in (PARCELS, BOTH) and not attr.sale_level
     need_sales = population in (SALES, BOTH) and session.dataset.sales is not None
     p_values = parcel_values(session, attr) if need_parcels else None
     if need_sales:
-        s_index, s_values = sale_values(session, attr)
+        s_index, s_values = sale_values(session, attr, vacant_only)
         s_parcel = session.dataset.sales["parcel"].to_numpy()[s_index]
     for s in selections:
         if need_parcels:
@@ -454,8 +456,8 @@ class Comparison:
 
 
 def compare(session, attr: Attribute, selections: list[Selection], population: str,
-            log: bool = False) -> Comparison:
-    groups = build_groups(session, attr, selections, population)
+            log: bool = False, vacant_only: bool = False) -> Comparison:
+    groups = build_groups(session, attr, selections, population, vacant_only)
     result = Comparison(attr, population, groups, [summarize(g, attr.categorical) for g in groups])
     if attr.categorical:
         result.categories = categories(groups)
