@@ -58,6 +58,7 @@ class _Reader:
         self.filter_fields = dataset.filter_fields()  # (key, label, kind)
         self.kinds = {key: kind for key, _, kind in self.filter_fields}
         self.numeric = dataset.numeric_fields()  # (key, label)
+        self.has_rate = False  # the table read last gave a rate
 
     def fail(self, message: str) -> None:
         self.errors.append(message)
@@ -143,7 +144,7 @@ class _Reader:
             return None
         return Adjustment(condition, kind, float(d["amount"]), name.strip(), per, float(above) if per else 0.0)
 
-    def table(self, d) -> LandTable | None:
+    def table(self, d, rate_optional: bool = False) -> LandTable | None:
         if not isinstance(d, dict):
             self.fail("A land table must be an object with \"unit\", \"rate\" and \"adjustments\" (or null for none)")
             return None
@@ -156,6 +157,9 @@ class _Reader:
         if unit is None:
             self.fail(f"unit {d.get('unit')!r} is not one of this session's units: {', '.join(units)}")
         rate = d.get("rate")
+        self.has_rate = rate is not None
+        if rate is None and rate_optional:
+            rate = 0
         if _is_number(rate):
             rate = {"type": FlatRate.type, "rate": rate}
         if not isinstance(rate, dict) or rate.get("type", FlatRate.type) not in RATE_MODELS:
@@ -186,6 +190,17 @@ def land_table(dataset, data) -> LandTable | None:
     if reader.errors:
         raise TableError(reader.errors)
     return table
+
+
+def template(dataset, data) -> tuple[LandTable, bool]:
+    """A land table whose rate may be left out, to be given per neighborhood (a batch edit) or
+    solved for. Returns the table and whether it had a rate; without one its rate is 0.
+    Raises TableError listing every problem."""
+    reader = _Reader(dataset)
+    table = reader.table(data, rate_optional=True)
+    if reader.errors:
+        raise TableError(reader.errors)
+    return table, reader.has_rate
 
 
 def parcel_filter(dataset, data, where: str = "filter") -> Filter:

@@ -78,7 +78,12 @@ def rpc(state, method, params=None, token=None):
         return json.loads(response.read())
 
 
+EDITING = ("set_land_table", "set_land_tables", "apply_land_table_to_children", "undo_own_action")
+
+
 def call_tool(qapp, state, name, **arguments):
+    if name in EDITING:  # an editing tool must say which session it means: the open one, unless the test says
+        arguments.setdefault("session", state.context().session_id)
     answer = in_thread(qapp, lambda: rpc(state, "tools/call", {"name": name, "arguments": arguments}))
     return answer["result"]
 
@@ -132,7 +137,7 @@ def test_settings_keep_the_port_and_token_and_nothing_about_being_on(qapp, tmp_p
     assert not path.exists()  # nothing is read or written until the feature is used
     token = first.settings.token
     assert len(token) >= 32 and first.settings.port == DEFAULT_PORT and first.settings.notice_read is False
-    assert set(json.loads(path.read_text())) == {"port", "token", "notice_read"}
+    assert set(json.loads(path.read_text())) == {"port", "token", "notice_read", "last_session"}
 
     again = Connections(path)
     assert again.settings.token == token  # a client is configured once
@@ -154,7 +159,7 @@ def test_a_client_reads_the_live_session(qapp, state, window, session):
     assert state.running and state.url.startswith("http://127.0.0.1:")
 
     listed = in_thread(qapp, lambda: rpc(state, "tools/list"))["result"]["tools"]
-    assert len(listed) == 21 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 18
+    assert len(listed) == 28 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 24
     hello = in_thread(qapp, lambda: rpc(state, "initialize", {"protocolVersion": "2025-06-18"}))["result"]
     assert hello["serverInfo"]["name"] == "land-painter" and "read_only" in hello["instructions"]
 
@@ -220,10 +225,20 @@ def test_official_sdk_client_conformance(qapp, state, window):
         "query_sales": {"limit": 2}, "get_parcel": {"key": "P0"},
         "preview_land_table": {"neighborhood": B, "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 9}}},
         "check_adjustment_against_market": {"neighborhood": A, "adjustment": 0},
-        "set_land_table": {"neighborhood": B, "rationale": "Conformance",
+        "get_data_mappings": {}, "pooled_ratio_study": {"neighborhoods": [A, B]},
+        "summarize_parcels": {"group_by": "view", "value": "land_value"},
+        "summarize_sales": {"group_by": "quarter"}, "solve_rate": {"neighborhood": A},
+        "list_neighborhoods": {"parcel_filter": lake},
+        "preview_land_tables": {"tables": {"lot": {"unit": "Lot"}},
+                                "edits": [{"neighborhood": B, "table": "lot", "rate": 9}]},
+        # The first session a model sees through a fresh settings file is session 1.
+        "set_land_table": {"neighborhood": B, "rationale": "Conformance", "session": 1,
                            "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 9}}},
-        "apply_land_table_to_children": {"neighborhood": 0, "rationale": "Conformance"},
-        "undo_own_action": {},
+        "set_land_tables": {"rationale": "Conformance", "session": 1, "tables": {"lot": {"unit": "Lot"}},
+                            "edits": [{"neighborhood": B, "table": "lot", "rate": 11},
+                                      {"neighborhood": A, "table": None}]},
+        "apply_land_table_to_children": {"neighborhood": 0, "rationale": "Conformance", "session": 1},
+        "undo_own_action": {"session": 1},
     }
     state.set_access("full")
 
@@ -238,9 +253,10 @@ def test_official_sdk_client_conformance(qapp, state, window):
             return hello, names, results, refused
 
     hello, names, results, refused = in_thread(qapp, lambda: asyncio.run(client()))
-    assert hello.server_info.name == "land-painter" and len(names) == 21
+    assert hello.server_info.name == "land-painter" and len(names) == 28
     for name, result in results.items():
         assert not result.is_error and "revision" in result.structured_content, name
+        assert result.structured_content["session"] == 1, name
     assert refused.is_error and "no neighborhood 99" in refused.content[0].text
 
 
@@ -636,3 +652,81 @@ def test_unnamed_clients_are_attributed_generically(qapp, state, window, session
     assert window.undo_action.text() == "Undo Edit Land Table (AI model)"
     in_thread(qapp, lambda: rpc(state, "initialize", {"clientInfo": {"name": "  claude-code  "}}))
     assert state.client_name() == "claude-code"
+
+
+# --- Session id --------------------------------------------------------------------------------------
+
+
+def test_each_session_a_model_sees_gets_the_next_id(qapp, state, window, session, tmp_path):
+    from land_painter import app
+    from land_painter.mcp import ui
+
+    assert "last_session" not in (state.path.read_text() if state.path.exists() else "")
+    first = state.context().session_id
+    assert first == 1 and state.context().session_id == 1  # the same session keeps its id
+    assert json.loads(state.path.read_text())["last_session"] == 1
+
+    other = tmp_path / "other"
+    other.mkdir()
+    app._windows.append(app.MainWindow(rich_session(other)))  # the user opens another session
+    assert state.context().session_id == 2
+
+    # The app restarts: the count carries on, so a reconnecting model can't mistake the session.
+    restarted = ui.Connections(state.path)
+    try:
+        assert restarted.context().session_id == 3
+    finally:
+        restarted.stop()
+    assert state.context().session_id == 2  # this run's session is still the one it was
+    third = tmp_path / "third"
+    third.mkdir()
+    app._windows.append(app.MainWindow(rich_session(third)))
+    assert state.context().session_id == 4  # past what the other instance gave out
+
+
+def test_an_edit_meant_for_another_session_is_refused(qapp, state, window, session, tmp_path):
+    from land_painter import app
+
+    full_access(state)
+    seen = call_tool(qapp, state, "get_session")["structuredContent"]
+    assert seen["session"] == 1
+    other = tmp_path / "other"
+    other.mkdir()
+    replacement = rich_session(other)
+    new_window = app.MainWindow(replacement)  # same neighborhood ids, a different session
+    app._windows.append(new_window)
+    state.set_access("full")  # the user grants it again for the new session
+    table = {"unit": "Area", "rate": {"type": "flat", "rate": 9.0}}
+    refused = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table, rationale="Stale plan",
+                        session=seen["session"])
+    text = refused["content"][0]["text"]
+    assert refused["isError"] and "you gave session 1, but the open session is 2" in text
+    assert replacement.neighborhoods.neighborhoods[A].table == lake_table(replacement)
+    assert call_tool(qapp, state, "get_session")["structuredContent"]["session"] == 2
+    accepted = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table, rationale="Re-read", session=2)
+    assert accepted["isError"] is False and replacement.neighborhoods.neighborhoods[A].table.rate.rate == 9.0
+
+
+def test_a_batch_lands_in_the_window_as_one_undo(qapp, state, window, session):
+    full_access(state)
+    in_thread(qapp, lambda: rpc(state, "initialize", {"clientInfo": {"name": "Test Model"}}))
+    window._select(A)
+    window.land_panel.draft = lake_table(session, 9.0)  # the user's unapplied edits on A
+    arguments = {"tables": {"lot": {"unit": "Lot"}}, "rationale": "Flat lots here",
+                 "edits": [{"neighborhood": A, "table": "lot", "rate": 30000}, {"neighborhood": B, "table": "lot",
+                                                                                 "rate": 20000}]}
+    refused = call_tool(qapp, state, "set_land_tables", **arguments)
+    assert refused["isError"] and "the user is editing the land table of A" in refused["content"][0]["text"]
+    assert session.neighborhoods.neighborhoods[B].table is None  # none of it was applied
+    window.land_panel._revert()
+
+    result = call_tool(qapp, state, "set_land_tables", **arguments)
+    assert result["isError"] is False and result["structuredContent"]["changed"] == 2
+    assert session.neighborhoods.neighborhoods[A].table == LandTable("Lot", FlatRate(30000.0))
+    assert window.land_panel.draft == LandTable("Lot", FlatRate(30000.0)) and not window.land_panel.dirty
+    assert window.undo_action.text() == "Undo Edit 2 Land Tables (Test Model)"
+    message = window.statusBar().currentMessage()
+    assert message.startswith("Test Model changed the land tables of 2 neighborhoods: Flat lots here")
+    window.undo()  # one Ctrl+Z
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session)
+    assert session.neighborhoods.neighborhoods[B].table is None and window.land_panel.draft == lake_table(session)

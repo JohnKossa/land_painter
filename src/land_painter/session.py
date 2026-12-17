@@ -32,6 +32,7 @@ from .actions import (
     ReassignParcels,
     RenameNeighborhood,
     SetLandTable,
+    SetLandTables,
     SetSaleFlags,
     SplitNeighborhood,
     decode,
@@ -415,6 +416,19 @@ class Session:
             return False
         self.do(SetLandTable(neighborhood, table, previous), origin)
         return True
+
+    def set_land_tables(self, edits: list[tuple[int, LandTable | None]], origin: dict | None = None) -> list[int]:
+        """Set several neighborhoods' land tables as one undoable action. Returns the
+        neighborhoods whose table changed; those that already had theirs are left out of the
+        action, and nothing is recorded when none change."""
+        model = self.neighborhoods
+        changing = [(n, table) for n, table in edits if model.neighborhoods[n].table != table]
+        if not changing:
+            return []
+        neighborhoods = [n for n, _ in changing]
+        self.do(SetLandTables(neighborhoods, [table for _, table in changing],
+                              [model.neighborhoods[n].table for n in neighborhoods]), origin)
+        return neighborhoods
 
     def apply_table_to_children(self, neighborhood: int, origin: dict | None = None) -> int:
         """Copy a neighborhood's land table to its direct children; returns how many changed."""

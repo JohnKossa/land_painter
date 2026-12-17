@@ -1,6 +1,6 @@
 # MCP Server — Design
 
-Status: **phases 0, 1 and 2 are built, and phase 3 is planned** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; then Full access: the editing tools, the access switch, attribution and the mid-edit refusals). Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
+Status: **phases 0 to 3 are built** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; Full access: the editing tools, the access switch, attribution and the mid-edit refusals; then the changes from the first county-scale run: a session id, smaller results, the arithmetic tools and batch edits). The changes that run asked of the app itself (both markets in Guess and the ranking, field categories) are planned, not built. Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
 
 # Purpose
 
@@ -155,7 +155,7 @@ What `server.py` implements:
 |---|---|
 | Telling the client the tool list changed | The tool list never changes (see [Editing](#editing)): every tool is always listed, and the access level is enforced on each call |
 | Progress updates during slow tools | None. The slow tools (spatial test, amenity check, all-neighborhood metrics) just take seconds to answer |
-| Telling the client the session changed | The model finds out on its next call, from `revision` |
+| Telling the client the session changed | The model finds out on its next call, from `session` and `revision` |
 | Server-initiated requests (sampling) | Not available. This is one of the two routes to copilot's model-backed buttons, so copilot may bring streaming back |
 
 If any of these turns out to matter in use, streaming can be added to `server.py` without touching the tools.
@@ -212,8 +212,10 @@ A table a model sends is held to what the land table panel can build, so the hum
 * **Structured JSON** with an output schema per tool. Missing and undefined values are `null`. A statistic the UI shows as "Undefined" is `null` beside its `n`.
 * **Highlight flags.** Wherever the UI highlights a value (ratio statistics outside IAAO ranges, CHD above 15, clustering at p < 0.05, building share above 50%), the result has a matching flag. The model sees the same warnings as the human.
 * **Scope matches the UI.** A neighborhood's metrics cover the parcels directly in it. Tools that can roll up a subtree say so explicitly (`include_children`).
-* **Bounded.** Sessions hold hundreds of thousands of parcels. Row tools take `limit` (default 50, capped) and `offset`, and always return the total count. Nothing returns the whole parcel table.
-* **Revision.** Every result carries `revision`, a counter that goes up on every change, undo, redo or session replacement. Write tools accept `expected_revision` and refuse if the session has moved on.
+* **Bounded.** Sessions hold hundreds of thousands of parcels. Row tools take `limit` (default 50, capped) and `offset`, and always return the total count. Nothing returns the whole parcel table. A result's rows are also held to a size budget (about 40,000 characters): when a page would exceed it, fewer rows come back and `truncated` says so and gives the offset to continue from.
+* **Session.** Every result carries `session`, a small integer naming the open session. A different number means a different session is open (or this one was reopened), and nothing learned before applies. Editing tools require it and are refused when it isn't the current one.
+* **Revision.** Every result carries `revision`, a counter that goes up on every change, undo, redo or session replacement. Write tools accept `expected_revision` and refuse if the session has moved on. It is one counter for the whole session, so it is no use to a worker while others are editing.
+* **Compact where there are many.** A result that carries a ratio study per row (the neighborhood metrics list, summaries, batch results) gives it as one short line rounded as the app displays it, with `flags` naming what is outside its range. `get_metrics` has every figure in full.
 
 # Tools
 
@@ -222,19 +224,23 @@ A table a model sends is held to what the land table panel can build, so the hum
 | Tool | Returns | Backed by |
 |---|---|---|
 | `get_session` | Session file, parcel/sale/neighborhood counts, units of measure, which optional data is mapped (cost, roll values, sale dates), data issues, access level, undo/redo labels, and UI state: the selected neighborhood and whether the human has unapplied edits open | `Session`, `Dataset` |
+| `get_data_mappings` | The input files and the column behind each thing the app reads: parcel key, sale price, date and vacant flag, units, costs, roll values, neighborhood codes, with any cleaning. The app knows a column only by name | `ImportConfig` |
 | `list_fields` | Each filterable field: key, label, kind (continuous / categorical / flag), and whether it can be a per-unit quantity | `Dataset.filter_fields`, `numeric_fields` |
 | `describe_field` | A field's distribution, county-wide or in one neighborhood: quantiles for continuous, value counts for categorical | `Dataset.characteristic` |
-| `list_neighborhoods` | Tree rows: id, name, path, parent, parcel count, unit, rate, adjustment count. Filter by parent or name; paged (a county can have thousands) | `NeighborhoodModel` |
-| `get_neighborhood` | One neighborhood: land table (JSON + readable), per-adjustment match counts, children, adjacent neighborhoods, land value summary | `Session`, `adjacent_neighborhoods` |
+| `list_neighborhoods` | Tree rows: id, name, path, parent, parcel count, unit, rate, adjustment count. Filter by parent, subtree, name, has-table, or a parcel filter (the neighborhoods of a place); paged (a county can have thousands) | `NeighborhoodModel` |
+| `get_neighborhood` | One neighborhood: land table (JSON + readable) and its short hash, per-adjustment match counts, children, adjacent neighborhoods, land value summary | `Session`, `adjacent_neighborhoods` |
 | `get_metrics` | Everything in the metrics panel: ratio study (and the previous roll's, side by side), CHD, the three allocation ratios, land value over sale price, roll change and big movers, evidence per unit with the best unit. `neighborhood: null` gives the county-wide banner | `metrics.compute` |
 | `get_spatial_clustering` | Residual spatial autocorrelation for one neighborhood. Separate because it is the one expensive metric | `spatial.residual_autocorrelation` |
-| `list_neighborhood_metrics` | The ratio study and CHD for every neighborhood in one table, sortable, to find where to look. The same table as the new Tools → Neighborhood Metrics view | `metrics.neighborhood_table` (new) |
+| `list_neighborhood_metrics` | The ratio study and CHD for every neighborhood in one table, sortable, to find where to look. The same table as the new Tools → Neighborhood Metrics view, one short row each. Same filters as `list_neighborhoods`; `include_roll` adds the previous roll's ratio study, and sorting by `cod_vs_roll` finds where the tables are worse than the roll | `metrics.neighborhood_table` (new) |
+| `pooled_ratio_study` | One ratio study over any set of neighborhoods taken together, with the previous roll's on the same sales and the improved sales' median land ratio | `metrics.ratio_studies` |
+| `summarize_parcels` | Counts, and the median of a value, by the groups of a field (a numeric one cut into equal-sized groups) or by neighborhood | `groupby` |
+| `summarize_sales` | The usable sales grouped by sale period, type, neighborhood or a field: each group's vacant ratio study, improved median land ratio, the roll's median and the median price | `groupby`, `metrics.ratio_study` |
 | `compare_neighborhoods` | The Compare tab: per-group summary, effect-size matrix (Cliff's δ / Cramér's V with magnitude words), optional histogram bins. Groups are neighborhoods, subtrees, or "rest of parent" | `compare.compare` |
 | `list_compare_attributes` | The attributes Compare offers for this session | `compare.attributes` |
 | `split_check` | The land/building split check on the current roll | `split.split_check` |
 | `query_parcels` | Parcel rows by neighborhood, filter (same grammar as adjustments) or keys: units, land value and its components (base, multiplier, addition), roll values, cost, chosen fields. Always returns the match count, so it also answers "how many parcels match this filter?" | `Dataset`, `land_table.components` |
 | `get_parcel` | The parcel details panel: every attribute beside its neighborhood norm with the "unusual" flags, the value breakdown with which adjustments matched, and the parcel's sales | `parcel_details` |
-| `query_sales` | The sales pane: price, date, type, flag, land ratio, price per unit, neighborhood. Filter by neighborhood, type, flag, or "land value over price" | `sales`, `metrics.over_price_sales` |
+| `query_sales` | The sales pane: price, date, type, flag, land ratio, price per unit, neighborhood. Filter by neighborhood, type, flag, date range, or "land value over price" | `sales`, `metrics.over_price_sales` |
 
 ## Checking a land table (read-only what-ifs)
 
@@ -242,7 +248,9 @@ These change nothing, and are available at both access levels. They are how a mo
 
 | Tool | Returns | Backed by |
 |---|---|---|
-| `preview_land_table` | For a candidate table on a neighborhood: validation errors, per-adjustment match counts, the land value summary, the **full metrics under the candidate**, and the same metrics under the applied table for comparison | `Session.values_for`, `metrics.compute(land=…)` |
+| `preview_land_table` | For a candidate table on a neighborhood: validation errors, per-adjustment match counts, the land value summary, the **metrics under the candidate**, and the same metrics under the applied table for comparison. Not the per-unit evidence, which is about the sales and so the same under any table | `Session.values_for`, `metrics.compute(land=…)` |
+| `preview_land_tables` | The same for a batch: named tables assigned to many neighborhoods, each with its rate. A line per neighborhood and one pooled ratio study, before and after | `metrics.ratio_by_neighborhood` |
+| `solve_rate` | The rate that would put a neighborhood's median ratio on target for a unit and adjustments, solved separately on vacant and on improved sales, each shown against both markets. Evidence only: the model states the rate | `metrics.solve_rate` |
 | `rank_adjustment_candidates` | Fields ranked by how strongly they track the table's residuals on sales (the "which adjustment next?" hint), with direction and sample size | `metrics.residual_signal` |
 | `suggest_adjustment_amount` | The app's own guess for an adjustment's amount, for a multiplier, flat addition or per-unit addition, with the basis and sample size the dialog shows | `per_unit_fit`, `per_unit_land_evidence` |
 | `check_adjustment_against_market` | The amenity allocation check: market, land and building premiums with ranges, building share, assessed vs. market | `allocation.amenity_allocation` |
@@ -253,11 +261,12 @@ Full access only. They are always in the tool list, because without streaming th
 
 | Tool | Effect |
 |---|---|
-| `set_land_table` | Apply a table to a neighborhood (or remove it with `null`) as one journaled, undoable action. Rationale required. Returns the neighborhood's metrics after the edit |
+| `set_land_table` | Apply a table to a neighborhood (or remove it with `null`) as one journaled, undoable action. Rationale required. Returns a one-line summary of the neighborhood after the edit and the table's hash, not the table and metrics over again |
+| `set_land_tables` | Apply tables to many neighborhoods as one action, so one undo takes back the whole batch. Named tables, then an edit per neighborhood with its own rate. All or nothing. Rationale required |
 | `apply_land_table_to_children` | The existing "apply to all children" action. Rationale required |
 | `undo_own_action` | Undo the latest action, only if a model made it. Never undoes the human's work: once the human has done anything since, it is refused |
 
-Each takes an optional `expected_revision` and is refused if the session has moved on. Every refusal says that nothing was changed and what to do about it.
+Each requires `session`, the id of the session the model means to edit, and is refused if a different one is open. Each takes an optional `expected_revision` and is refused if the session has moved on. Every refusal says that nothing was changed and what to do about it.
 
 # Access levels
 
@@ -317,7 +326,8 @@ What is open:
 | **0. Spike** (built) | A stub server with one tool, run from source: `python -m land_painter.mcp`. Confirm the clients we care about connect to a JSON-only server with a static bearer token. Confirmed with the official SDK's client and with Claude Code | None |
 | **1. Read-only** (built) | The Neighborhood Metrics view. Server, bridge, the core refactors, validation, all Reading and Checking tools | Tools → Neighborhood Metrics; Tools → AI Model Connections; activity log |
 | **2. Full** (built) | `set_land_table` and the other editing tools, attribution in the journal, mid-edit refusals, undo guard, access level switch | Access level setting; attributed undo labels |
-| **3. County scale** (planned) | Session id in every result, editing tools that don't echo, data mappings tool, sale date range and summaries, rate solver, pooled ratio study, group-by, neighborhood filters, roll columns, smaller results, batch apply and preview. Separately, in the app itself: both markets shown in Guess and the ranking, and field categories at import. See [Planned (phase 3)](#planned-phase-3-from-the-first-county-scale-run) | Guess offers a vacant and an improved figure; fields are categorised land, building or unknown |
+| **3. County scale** (built) | Session id in every result, editing tools that don't echo, data mappings tool, sale date range and summaries, rate solver, pooled ratio study, group-by, neighborhood filters, roll columns, smaller results, batch apply and preview. See [Planned (phase 3)](#planned-phase-3-from-the-first-county-scale-run) and [As built (phase 3)](#as-built-phase-3) | None, beyond a batch reading "Undo Edit 362 Land Tables (client)" |
+| **4. Both markets, field categories** (planned) | In the app itself: a vacant and an improved figure wherever one blended figure is given now (Guess, the ranking), and fields categorised land, building or unknown at import. Needs design. See [The adjustment helpers, tried on real data](#the-adjustment-helpers-tried-on-real-data) | Guess offers two figures; a field category step at import |
 | **Packaging** (shelved) | The two builds from one spec, signing, a loopback listener on a managed machine, distribution. After the feature has proven itself locally; order relative to Copilot is open | The `land-painter-mcp` build |
 | **Copilot** | Needs its own design first | Ghosted suggestions, model-backed buttons |
 | **Later** | See below | |
@@ -354,7 +364,7 @@ Phase 1 is useful on its own: a model can already audit a session, find the wors
 
 ## Planned (phase 3): from the first county-scale run
 
-Nothing in this section is built. It comes from the first real use at scale: a model set 362 land tables in a Lee County session at Full access, using six parallel workers, and was then asked what worked and what didn't (`tmp/Claude_mcp_feedback.txt`). The tools were designed around one neighborhood at a time with the human watching. That run was a whole-county job, and most of what follows is the difference.
+The ten items under Agreed are built (see [As built (phase 3)](#as-built-phase-3)); the rest of this section is not. It comes from the first real use at scale: a model set 362 land tables in a Lee County session at Full access, using six parallel workers, and was then asked what worked and what didn't (`tmp/Claude_mcp_feedback.txt`). The tools were designed around one neighborhood at a time with the human watching. That run was a whole-county job, and most of what follows is the difference.
 
 ### Agreed
 
@@ -457,6 +467,43 @@ What follows from those, proposed:
 ### Not yet decided
 
 * **A note on a land table** ("condos, deliberately $0"). An app feature with a session file change, not only an MCP one.
+
+## As built (phase 3)
+
+Items 1 to 10 under Agreed, above. 28 tools: 24 that read or check, 4 that edit.
+
+**Using it.** Nothing new in the app's menus. A client that was already set up must reconnect to see the new tools, and its editing calls now need `session`. A session with a batch edit in it does not open in a build from before this phase.
+
+**What it did to sizes** (on the test fixture; a county's rows are longer by the length of its names):
+
+| | Before | Now |
+|---|---|---|
+| A `list_neighborhood_metrics` row | 370 to 470 characters | 230 to 250 (about 360 with the roll's study) |
+| `preview_land_table` | 5,460 | 2,920 |
+| `set_land_table` result | 2,945 | 312 |
+| The tool list a client puts in the model's context (names, descriptions, input schemas) | 29,000 for 21 tools | 44,700 for 28 tools |
+
+The last row went the wrong way: seven more tools and the new arguments cost about 16,000 characters in every conversation, before a single call. It would have been 50,600; the land table and filter grammars are now spelled out once each (in `preview_land_table`, `preview_land_tables` and `query_parcels`) and every other tool that takes one carries only its shape and a pointer. Worth watching for small-context models: the next saving would be fewer, broader tools, not shorter descriptions.
+
+**Where the build differs from the plan above:**
+
+* **The session id** is given out the first time a model sees a session, not when the session is opened, so sessions no model ever reads don't use up numbers. The counter is `last_session` in `mcp.json`; it is read again before each new id in case a second Land Painter has counted on. The `revision` offset from phase 1 is still there, though the id now does its job.
+* **Read-only is still the first refusal.** An editing call without `session` at Read-only is told access is read-only, not that an argument is missing.
+* **Neighborhood rows are flat objects with short names, not columns and an array of arrays.** That would have been about a third of the size again, but leaves a model counting positions. Numbers in these rows are rounded as the app shows them (ratios to 4 places, COD and CHD to 2); `flags` is judged before rounding.
+* **`solve_rate` answers twice**, once per market, each answer shown against both markets, with a note when the two rates are more than 25% apart or when either rests on fewer than 5 sales. This is the "show both markets" decision applied to a tool that didn't exist when it was made. It solves for the median ratio only.
+* **`pooled_ratio_study` takes the neighborhood filters as well as a list of ids**, so "the neighborhoods with parcels in this tract" is one call. With a parcel filter it pools the whole of each such neighborhood, not only the matching parcels.
+* **Group-by is two tools**, `summarize_parcels` and `summarize_sales`, because what is worth summarising differs: a value's median for parcels, both markets' ratios for sales. A numeric field to group by is cut into 2 to 10 groups of about equal size.
+* **Batches name their tables; a table can't be written inside an edit.** The cap is 500 edits. A neighborhood that already has the table it is sent is reported as unchanged and is not part of the action, so a batch that changes one neighborhood reads "Edit Land Table" in the Undo menu, and one that changes none records nothing.
+* **`set_land_table`'s result has a `table_hash`** (the first 8 hex digits of a hash of the table as stored), and `get_neighborhood` reports the same one, so a model can check what is applied without reading the table back.
+* **`undo_own_action` lists at most 100 neighborhoods** of a batch it undoes, with the total.
+* **The size budget also covers** `query_parcels`, `split_check` and the batch results. A batch result cut short says so; the edits were all applied regardless.
+* **Nothing from the adjustment helpers section was built.** A caller-named scope for the amenity check, `assessed_over_market` going null, and the ranking's row limit are MCP-only and small, but they belong with the rest of that section's decisions.
+
+**New in the core** (no MCP imports, usable by the UI): `metrics.ratio_studies`, `ratio_by_neighborhood`, `improved_land_ratios`, `solve_rate`, a `roll_ratio` on each `neighborhood_table` row; `groupby.py`; the `SetLandTables` action and `Session.set_land_tables`; `MainWindow.apply_land_tables`.
+
+**Tested.** As before, plus: each new tool against the core function behind it; the solver putting the median on target, with and without additions, and saying why when it can't; a batch as one action that undoes whole, replays from a saved file, and is refused whole for any one problem; the session id rising across replaced sessions and across a restart, and a stale one refused over the wire; rows held to the size budget without skipping any. The SDK conformance test calls every tool, the editing ones included.
+
+**Not yet tried:** any of this in the real window from a real client, or on a real county. The timings of the new tools on a large session are unmeasured.
 
 ## Later candidates
 

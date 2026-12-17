@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .data.config import CONTINUOUS, DEPRECIATED_COST, ROLL_LAND
-from .land_table import LOT, LandTable, evaluate, excess_quantity
+from .land_table import LOT, FlatRate, LandTable, components, evaluate, excess_quantity
 from .sales import KNOWN_GOOD, sales_in_scope
 
 # --- Statistics -----------------------------------------------------------------------
@@ -336,6 +336,60 @@ def _vacant_ratio_study(land, sale_parcel, price, vacant_sales) -> RatioStudy:
     return ratio_study(v_land[valued], price[vacant_sales][valued])
 
 
+def _roll_ratio_study(roll, sale_parcel, price, vacant_sales) -> RatioStudy:
+    """The previous roll's ratio study over the vacant sales whose parcel has a positive roll value."""
+    if not len(vacant_sales):
+        return ratio_study(np.zeros(0), np.zeros(0))
+    v_roll = roll[sale_parcel[vacant_sales]]
+    with np.errstate(invalid="ignore"):
+        priced = v_roll > 0
+    return ratio_study(v_roll[priced], price[vacant_sales][priced])
+
+
+def ratio_studies(session, parcel_mask: np.ndarray,
+                  land: np.ndarray | None = None) -> tuple[RatioStudy, RatioStudy | None]:
+    """The ratio study on the usable vacant sales of the masked parcels, and the previous roll's
+    on the same sales (None when roll land value isn't mapped). The mask can span any set of
+    neighborhoods; for one neighborhood these equal ``compute``'s ``ratio`` and ``roll.roll_ratio``.
+    ``land`` overrides the session's land values."""
+    land = session.land_values if land is None else land
+    sale_parcel, price, vacant_sales, _ = _sales_arrays(session, parcel_mask)
+    study = _vacant_ratio_study(land, sale_parcel, price, vacant_sales)
+    roll = roll_land_values(session.dataset)
+    return study, None if roll is None else _roll_ratio_study(roll, sale_parcel, price, vacant_sales)
+
+
+def ratio_by_neighborhood(session, neighborhoods, land: np.ndarray | None = None) -> dict[int, RatioStudy]:
+    """The vacant-sale ratio study of each of ``neighborhoods`` (the parcels directly in each),
+    grouping the sales once. ``land`` overrides the session's land values."""
+    land = session.land_values if land is None else land
+    sales = session.dataset.sales
+    if sales is None:
+        return {int(n): ratio_study(np.zeros(0), np.zeros(0)) for n in neighborhoods}
+    scope = sales_in_scope(session.sale_flags, sales)
+    vacant = scope.vacant_sales
+    grouped = _group(vacant, session.neighborhoods.assignment[scope.parcel[vacant]])
+    none = np.zeros(0, dtype=np.int64)
+    return {int(n): _vacant_ratio_study(land, scope.parcel, scope.price, grouped.get(int(n), none))
+            for n in neighborhoods}
+
+
+def improved_land_ratios(session, parcel_mask: np.ndarray, land: np.ndarray | None = None) -> np.ndarray:
+    """Land value ÷ (price − depreciated cost) for the usable improved sales of the masked
+    parcels that have a land value, a cost and a positive residual. Empty without a cost."""
+    dataset = session.dataset
+    if dataset.sales is None or DEPRECIATED_COST not in dataset.parcels.columns:
+        return np.zeros(0)
+    land = session.land_values if land is None else land
+    scope = sales_in_scope(session.sale_flags, dataset.sales, parcel_mask)
+    improved = scope.improved_sales
+    parcel = scope.parcel[improved]
+    residual = scope.price[improved] - dataset.float_column(DEPRECIATED_COST)[parcel]
+    with np.errstate(invalid="ignore"):
+        ok = (residual > 0) & ~np.isnan(land[parcel])
+    return land[parcel][ok] / residual[ok]
+
+
 def _chd(dataset, unit, parcels, land) -> tuple[float | None, int]:
     """Horizontal uniformity: (COD of land value per unit across parcels, parcel count)."""
     units = dataset.unit_values(unit)[parcels]
@@ -471,6 +525,7 @@ class NeighborhoodRow:
     over_price: int  # usable sales whose land value exceeds the sale price
     over_price_checked: int
     roll_change: float | None  # median change from the previous roll; None when not mapped or not comparable
+    roll_ratio: RatioStudy | None = None  # the previous roll's ratio study on the same sales; None when not mapped
 
 
 def _group(indices: np.ndarray, keys: np.ndarray) -> dict[int, np.ndarray]:
@@ -509,8 +564,101 @@ def neighborhood_table(session) -> list[NeighborhoodRow]:
             index, neighborhood.name, model.path(index), len(parcels), table.unit if table else None,
             getattr(table.rate, "rate", None) if table else None, len(table.adjustments) if table else 0,
             len(v), _vacant_ratio_study(land, sale_parcel, price, v), chd, chd_n, over, checked,
-            float(np.median(change)) if len(change) else None))
+            float(np.median(change)) if len(change) else None,
+            _roll_ratio_study(roll, sale_parcel, price, v) if roll is not None else None))
     return rows
+
+
+# --- Solving for the rate ---------------------------------------------------------------------
+# The flat rate that puts a neighborhood's median ratio on target, for a given unit and set of
+# adjustments. Solved separately on each market, because they often disagree and which one
+# represents the neighborhood is a judgment: on vacant sales the ratio is land value ÷ price,
+# on improved sales land value ÷ (price − depreciated cost).
+#
+# A parcel's land value is rate × (units × multipliers) + additions, so each sale's ratio is a
+# straight line in the rate and the median ratio rises with it. Without additions the answer
+# is exact; with them it is found by bisection.
+
+
+@dataclass
+class RateSolution:
+    rate: float | None  # None when no rate reaches the target (see ``problem``)
+    n: int  # sales it was solved on
+    problem: str | None = None
+
+
+def _solve_rate(slope: np.ndarray, offset: np.ndarray, target: float) -> RateSolution:
+    """The rate r at which median(r × slope + offset) is ``target``."""
+    n = len(slope)
+    if n == 0:
+        return RateSolution(None, 0, "No usable sales with units to solve on.")
+    if np.any(slope < 0):
+        return RateSolution(None, n, "A negative multiplier makes some values fall as the rate rises.")
+
+    def median_at(rate: float) -> float:
+        return float(np.median(rate * slope + offset))
+
+    if not np.any(offset):
+        typical = float(np.median(slope))
+        if typical <= 0:
+            return RateSolution(None, n, "Most of the sales have no value at any rate (zero units or a zero "
+                                         "multiplier).")
+        return RateSolution(target / typical, n)
+    if median_at(0.0) > target:
+        return RateSolution(None, n, "The additions alone put the median ratio above the target, so no rate "
+                                     "of 0 or more reaches it.")
+    high = 1.0
+    for _ in range(200):
+        if median_at(high) >= target:
+            break
+        high *= 2
+    else:
+        return RateSolution(None, n, "No rate reaches the target: most of the sales have no value from the "
+                                     "rate (zero units or a zero multiplier).")
+    low = 0.0
+    for _ in range(100):
+        middle = (low + high) / 2
+        if median_at(middle) >= target:
+            high = middle
+        else:
+            low = middle
+    return RateSolution(high, n)
+
+
+def solve_rate(session, neighborhood: int, table: LandTable, target: float = 1.0) -> tuple[RateSolution, RateSolution]:
+    """(on vacant sales, on improved sales): the flat rate that puts the median ratio of the
+    sales directly in ``neighborhood`` at ``target``, with ``table``'s unit and adjustments
+    (its own rate is ignored). Changes nothing."""
+    dataset = session.dataset
+    sales = dataset.sales
+    if sales is None:
+        none = RateSolution(None, 0, "This session has no sales.")
+        return none, none
+    parcels = np.flatnonzero(session.neighborhoods.assignment == neighborhood)
+    per_rate = np.full(session.layer.n_parcels, np.nan)  # land value per dollar of rate
+    fixed = np.full(session.layer.n_parcels, np.nan)  # the additions
+    unit_table = LandTable(table.unit, FlatRate(1.0), table.adjustments)
+    base, multiplier, addition = components(unit_table, dataset.unit_values(table.unit)[parcels],
+                                            dataset.characteristic, parcels)
+    per_rate[parcels], fixed[parcels] = base * multiplier, addition
+    mask = np.zeros(session.layer.n_parcels, dtype=bool)
+    mask[parcels] = True
+    scope = sales_in_scope(session.sale_flags, sales, mask)
+
+    def solve(chosen: np.ndarray, market: np.ndarray) -> RateSolution:
+        parcel = scope.parcel[chosen]
+        with np.errstate(invalid="ignore"):
+            ok = np.isfinite(per_rate[parcel]) & np.isfinite(fixed[parcel]) & (market > 0)
+        return _solve_rate(per_rate[parcel][ok] / market[ok], fixed[parcel][ok] / market[ok], target)
+
+    vacant = scope.vacant_sales
+    on_vacant = solve(vacant, scope.price[vacant])
+    if DEPRECIATED_COST not in dataset.parcels.columns:
+        return on_vacant, RateSolution(None, 0, "No depreciated cost is mapped, so improved sales have no "
+                                                "market land value.")
+    improved = scope.improved_sales
+    cost = dataset.float_column(DEPRECIATED_COST)[scope.parcel[improved]]
+    return on_vacant, solve(improved, scope.price[improved] - cost)
 
 
 def per_unit_land_evidence(session, parcel_mask: np.ndarray, unit: str) -> np.ndarray:

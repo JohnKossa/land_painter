@@ -549,6 +549,17 @@ class MainWindow(SessionFilesMixin, QMainWindow):
             self._announce(origin, f"{'removed' if table is None else 'changed'} the land table of {name}")
         return True
 
+    def apply_land_tables(self, edits: list, origin: dict | None = None) -> list[int]:
+        """Set several neighborhoods' land tables ((neighborhood, table) pairs) as one undoable
+        action; returns the neighborhoods whose table changed."""
+        keep_draft = origin is not None and self.land_panel.dirty
+        changed = self.session.set_land_tables(edits, origin)
+        if changed:
+            self._values_changed(keep_draft)
+            if origin is not None:
+                self._announce(origin, f"changed the land tables of {len(changed):,} neighborhoods")
+        return changed
+
     def apply_table_to_children(self, neighborhood: int, origin: dict | None = None) -> int:
         """Copy a neighborhood's land table to its direct children; returns how many changed."""
         keep_draft = origin is not None and self.land_panel.dirty
@@ -568,7 +579,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         if action is not None:
             self._values_changed(keep_draft)
             if origin is not None:
-                self._announce(origin, f"undid its own {action.label}", with_rationale=False)
+                self._announce(origin, f"undid its own {action.title()}", with_rationale=False)
         return action
 
     def _announce(self, origin: dict, what: str, with_rationale: bool = True) -> None:

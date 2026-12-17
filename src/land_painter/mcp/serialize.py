@@ -8,6 +8,8 @@ as the human. No Qt and no MCP imports.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import math
 
 import numpy as np
@@ -92,6 +94,14 @@ def land_table(session, table: LandTable | None, parcels: np.ndarray) -> dict | 
     return {"unit": table.unit, "rate": table.rate.to_dict(), "adjustments": adjustments}
 
 
+def table_hash(table: LandTable | None) -> str | None:
+    """A short fingerprint of a land table as stored: equal tables have equal hashes. Lets a
+    model check what is applied without the table being sent back to it."""
+    if table is None:
+        return None
+    return hashlib.sha256(json.dumps(table.to_dict(), sort_keys=True).encode()).hexdigest()[:8]
+
+
 def value_summary(values: np.ndarray) -> dict:
     """Land values of a set of parcels: the panel's "median · total · without a value · negative"."""
     valid = values[~np.isnan(values)]
@@ -116,6 +126,17 @@ def ratio_study(study: RatioStudy) -> dict:
             "highlighted": study.outside_targets()}
 
 
+def rounded(value, digits: int) -> float | None:
+    return None if value is None else round(float(value), digits)
+
+
+def headline(study: RatioStudy) -> dict:
+    """A ratio study in one short line, rounded as the app displays it, for results that carry
+    one per row. ``flags`` names the statistics outside their range (judged before rounding)."""
+    return {"sales": study.n, "median": rounded(study.median, 4), "cod": rounded(study.cod, 2),
+            "prd": rounded(study.prd, 4), "prb": rounded(study.prb, 4), "flags": study.outside_targets()}
+
+
 def targets() -> dict:
     return {name: {"low": low, "high": high} for name, (low, high) in TARGETS.items()}
 
@@ -135,10 +156,12 @@ def roll(r: RollComparison | None) -> dict | None:
     }
 
 
-def metrics(m: Metrics, table_unit: str | None) -> dict:
-    """Everything the metrics panel shows for one neighborhood (bar the spatial test)."""
+def metrics(m: Metrics, table_unit: str | None, evidence: bool = True) -> dict:
+    """Everything the metrics panel shows for one neighborhood (bar the spatial test). The
+    per-unit evidence leaves out units with nothing to show, and is left out altogether with
+    ``evidence=False`` (it describes the sales, so it is the same under any land table)."""
     weights = m.weights
-    return {
+    result = {
         "parcels": m.n_parcels,
         "vacant_sales": m.n_vacant,
         "improved_sales": m.n_improved,
@@ -170,11 +193,14 @@ def metrics(m: Metrics, table_unit: str | None) -> dict:
                 "previous_roll_per_unit": value_range(e.roll),
                 "vacant_spread": e.vacant_spread, "improved_spread": e.residual_spread,
                 "residuals_left_out": e.residuals_dropped, "score": e.score,
-            } for e in m.evidence],
+            } for e in m.evidence if e.vacant is not None or e.residual is not None or e.roll is not None],
             "weights": {"vacant_noise": weights.vacant_noise, "improved_noise": weights.improved_noise,
                         "vacant_weight": weights.vacant_weight, "improved_weight": weights.improved_weight},
         },
     }
+    if not evidence:
+        del result["evidence"]
+    return result
 
 
 def autocorrelation(a: Autocorrelation) -> dict:

@@ -10,18 +10,25 @@ import numpy as np
 import pytest
 from mcp_fixtures import age_key, lake_table, parcel_only_session, rich_session, view_key
 
-from land_painter.land_table import ADD, MULTIPLY, FlatRate, LandTable
+from land_painter import groupby
+from land_painter.actions import SetLandTables, decode
+from land_painter.land_table import ADD, IN, MULTIPLY, Adjustment, Condition, FlatRate, LandTable
 from land_painter.mcp import serialize, tools, validate
 from land_painter.mcp.server import ToolError
 from land_painter.mcp.tools import Context
 from land_painter.metrics import (
+    _solve_rate,
     compute,
     guess_addition,
     guess_multiplier,
+    improved_land_ratios,
     neighborhood_table,
     per_unit_fit,
     preview,
+    ratio_by_neighborhood,
+    ratio_studies,
     residual_signal,
+    solve_rate,
 )
 from land_painter.neighborhoods import ROOT
 from land_painter.sales import DISQUALIFIED
@@ -62,6 +69,14 @@ def representative_calls(session, rich: bool) -> list[tuple[str, dict]]:
         ("preview_land_table", {"neighborhood": 0, "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 5}}}),
         ("preview_land_table", {"neighborhood": 0, "table": {"unit": "Furlongs", "rate": {"rate": 1}}}),
         ("rank_adjustment_candidates", {"neighborhood": 0}),
+        ("get_data_mappings", {}), ("pooled_ratio_study", {}), ("pooled_ratio_study", {"neighborhoods": [0]}),
+        ("summarize_parcels", {"group_by": "neighborhood", "value": "land_value"}),
+        ("summarize_sales", {"group_by": "neighborhood"}),
+        ("solve_rate", {"neighborhood": 0, "table": {"unit": "Lot"}}),
+        ("preview_land_tables", {"tables": {"lot": {"unit": "Lot"}},
+                                 "edits": [{"neighborhood": 0, "table": "lot", "rate": 5}]}),
+        ("preview_land_tables", {"edits": [{"neighborhood": 0, "table": "missing"}]}),
+        ("list_neighborhoods", {"within": 0, "has_table": False}),
     ]
     if rich:
         lake = {"terms": [{"field": "view", "op": "in", "values": ["LAKE"]}]}
@@ -69,6 +84,25 @@ def representative_calls(session, rich: bool) -> list[tuple[str, dict]]:
             ("get_neighborhood", {"neighborhood": A}), ("get_metrics", {"neighborhood": A}),
             ("get_metrics", {"neighborhood": B}), ("get_spatial_clustering", {"neighborhood": A}),
             ("list_neighborhood_metrics", {"sort_by": "cod", "descending": True, "min_sales": 1}),
+            ("list_neighborhood_metrics", {"sort_by": "cod_vs_roll", "include_roll": True, "within": 0,
+                                           "name_contains": "a", "has_table": True, "parcel_filter": lake}),
+            ("list_neighborhoods", {"parcel_filter": lake}),
+            ("pooled_ratio_study", {"neighborhoods": [0], "include_children": True}),
+            ("pooled_ratio_study", {"parcel_filter": lake, "has_table": True}),
+            ("summarize_parcels", {"group_by": "view", "value": "roll_change", "neighborhood": A}),
+            ("summarize_parcels", {"group_by": "age", "value": "Area", "bins": 3, "filter": lake,
+                                   "sort_by": "median", "descending": True}),
+            ("summarize_sales", {"group_by": "quarter", "neighborhood": 0, "include_children": True}),
+            ("summarize_sales", {"group_by": "view", "date_from": "2024-03-01", "date_to": "2024-09-30"}),
+            ("summarize_sales", {"group_by": "age", "bins": 2}), ("summarize_sales", {"group_by": "type"}),
+            ("solve_rate", {"neighborhood": A}), ("solve_rate", {"neighborhood": B, "target": 0.95,
+                                                                 "table": {"unit": "Area", "adjustments": []}}),
+            ("preview_land_tables", {
+                "tables": {"lake": {k: v for k, v in lake_json(session).items() if k != "rate"},
+                           "lot": {"unit": "Lot", "rate": {"type": "flat", "rate": 20000}}},
+                "edits": [{"neighborhood": A, "table": "lake", "rate": 2.5}, {"neighborhood": B, "table": "lot"},
+                          {"neighborhood": 0, "table": None}]}),
+            ("query_sales", {"date_from": "2024-03-01", "date_to": "2024-05-31", "sort_by": "date"}),
             ("describe_field", {"field": "view"}), ("describe_field", {"field": "age", "neighborhood": A}),
             ("describe_field", {"field": "unit:Area"}),
             ("compare_neighborhoods", {"attribute": "char:" + view_key(session),
@@ -123,7 +157,7 @@ def test_every_tool_result_fits_its_schema_and_changes_nothing(tmp_path, rich):
 
 def test_tool_names_and_descriptions_are_unique_and_present():
     names = [spec.name for spec in tools.SPECS]
-    assert len(names) == len(set(names)) == 21
+    assert len(names) == len(set(names)) == 28
     assert all(len(spec.description) > 40 for spec in tools.SPECS)
     listed = tools.mcp_tools(lambda: None)
     assert [t.name for t in listed] == names and all(t.output_schema for t in listed)
@@ -275,13 +309,18 @@ def test_neighborhood_metrics_table(session):
     assert result["total"] == result["all_neighborhoods"] == 3
     row = result["rows"][A]
     expected = compute(session, session.neighborhoods.assignment == A, "Area")
-    assert row["ratio_study"] == serialize.jsonable(serialize.ratio_study(expected.ratio))
-    assert (row["chd"], row["chd_parcels"], row["vacant_sales"]) == (expected.chd, expected.chd_n, expected.n_vacant)
-    assert row["roll_change"] == expected.roll.median_change and row["unit"] == "Area" and row["rate"] == 2.0
+    # One flat row, rounded as the app displays; the flags are judged on the unrounded values.
+    assert {k: row[k] for k in ("sales", "median", "cod", "prd", "prb")} == {
+        "sales": expected.ratio.n, "median": round(expected.ratio.median, 4), "cod": round(expected.ratio.cod, 2),
+        "prd": round(expected.ratio.prd, 4), "prb": round(expected.ratio.prb, 4)}
+    assert row["flags"] == expected.ratio.outside_targets() + (["chd"] if expected.chd > 15 else [])
+    assert (row["chd"], row["vacant_sales"]) == (round(expected.chd, 2), expected.n_vacant)
+    assert row["roll_change"] == round(expected.roll.median_change, 4) and row["unit"] == "Area"
+    assert row["rate"] == 2.0 and "roll" not in row and "path" not in row and "matching_parcels" not in row
 
     by_cod = run(session, "list_neighborhood_metrics", sort_by="cod", descending=True)["rows"]
-    assert by_cod[0]["id"] == A and by_cod[-1]["ratio_study"]["cod"] is None  # undefined sorts last either way
-    assert run(session, "list_neighborhood_metrics", sort_by="cod")["rows"][-1]["ratio_study"]["cod"] is None
+    assert by_cod[0]["id"] == A and by_cod[-1]["cod"] is None  # undefined sorts last either way
+    assert run(session, "list_neighborhood_metrics", sort_by="cod")["rows"][-1]["cod"] is None
     assert [r["id"] for r in run(session, "list_neighborhood_metrics", min_sales=1)["rows"]] == [A]
     assert run(session, "list_neighborhood_metrics", limit=1, offset=1)["rows"][0]["id"] == A
 
@@ -392,7 +431,8 @@ def test_query_sales(session):
 
 def test_sales_tools_without_sales(tmp_path):
     session = parcel_only_session(tmp_path)
-    assert run(session, "query_sales") == {"total": 0, "offset": 0, "sales": [], "revision": session.revision}
+    assert run(session, "query_sales") == {"total": 0, "offset": 0, "sales": [], "truncated": None, "session": 1,
+                                           "revision": session.revision}
     assert run(session, "get_parcel", key="P0")["sales"] == []
     with pytest.raises(ToolError, match="no sales"):
         run(session, "compare_neighborhoods", attribute="land", population="sales", groups=[{"neighborhood": 0}])
@@ -409,7 +449,8 @@ def test_preview_matches_the_core_and_applies_nothing(session):
     expected = preview(session, A, candidate)
     result = run(session, "preview_land_table", neighborhood=A, table=lake_json(session, 2.5, 1.3))
     assert result["valid"] is True and result["errors"] == [] and result["same_as_applied"] is False
-    assert result["metrics"] == serialize.jsonable(serialize.metrics(expected.metrics, "Area"))
+    assert result["metrics"] == serialize.jsonable(serialize.metrics(expected.metrics, "Area", evidence=False))
+    assert "evidence" not in result["metrics"] and "evidence" not in result["applied_metrics"]  # see get_metrics
     assert result["land_values"]["median"] == pytest.approx(np.median(expected.values))
     applied = compute(session, session.neighborhoods.assignment == A, "Area")
     assert result["applied_metrics"]["ratio_study"]["land_tables"]["median"] == applied.ratio.median
@@ -653,13 +694,16 @@ def test_revision_counts_changes_undo_and_redo(session):
 
 # --- Editing (Full access) ---------------------------------------------------------------------
 
-EDITING = ["set_land_table", "apply_land_table_to_children", "undo_own_action"]
+EDITING = ["set_land_table", "set_land_tables", "apply_land_table_to_children", "undo_own_action"]
 WHY = "The lake premium in the sales is nearer 30% than 20%"
 
 
 def edit(session, name, **arguments):
-    """A call with Full access."""
+    """A call with Full access, naming the open session unless the test names another."""
     context = arguments.pop("context", None) or Context(session, access=tools.FULL, client="Test Model")
+    named = arguments.pop("session_id", context.session_id)
+    if not tools.spec(name).read_only:
+        arguments["session"] = named
     return tools.call(tools.spec(name), context, arguments)
 
 
@@ -678,12 +722,14 @@ def test_editing_tools_are_listed_and_marked(session):
     for name in EDITING:
         assert listed[name]["annotations"]["readOnlyHint"] is False
         assert "expected_revision" in listed[name]["inputSchema"]["properties"]
-    assert "expected_revision" not in listed["get_session"]["inputSchema"]["properties"]
+        assert "session" in listed[name]["inputSchema"]["required"]
+    assert not {"expected_revision", "session"} & set(listed["get_session"]["inputSchema"]["properties"])
 
 
 def test_editing_is_refused_at_read_only(session):
     before = snapshot(session)
     calls = {"set_land_table": {"neighborhood": A, "table": lake_json(session, 9.0), "rationale": WHY},
+             "set_land_tables": {"edits": [{"neighborhood": A, "table": None}], "rationale": WHY},
              "apply_land_table_to_children": {"neighborhood": 0, "rationale": WHY}, "undo_own_action": {}}
     for name, arguments in calls.items():
         with pytest.raises(ToolError, match="your access is read-only") as refusal:
@@ -702,11 +748,16 @@ def test_set_land_table(session):
     jsonschema.validate(result, tools.spec("set_land_table").output_schema)
     assert result["changed"] is True and result["revision"] == start + 1 == session.revision
     assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 2.0, 1.3)
-    assert result["land_table"]["adjustments"][0]["amount"] == 1.3
-    expected = compute(session, session.neighborhoods.assignment == A, "Area")  # the metrics after the edit
-    assert result["metrics"] == serialize.jsonable(serialize.metrics(expected, "Area"))
-    assert result["land_values"]["median"] == pytest.approx(
-        np.median(session.land_values[session.neighborhoods.assignment == A]))
+    # A one-line summary of the neighborhood after the edit, not the table and metrics over again.
+    assert set(result) == {"scope", "changed", "table_hash", "summary", "undo", "session", "revision"}
+    expected = compute(session, session.neighborhoods.assignment == A, "Area")
+    values = session.land_values[session.neighborhoods.assignment == A]
+    assert result["summary"] == {"parcels": 80, "valued": 80, "total_land_value": round(values.sum()),
+                                 **serialize.headline(expected.ratio)}
+    assert result["table_hash"] == serialize.table_hash(lake_table(session, 2.0, 1.3)) != serialize.table_hash(
+        lake_table(session))
+    assert run(session, "get_neighborhood", neighborhood=A)["table_hash"] == result["table_hash"]
+    assert len(json.dumps(result)) < 600
 
     # One journaled action, attributed, and undoable like any other.
     assert result["undo"] == session.undo_label() == "Edit Land Table (Test Model)"
@@ -720,8 +771,8 @@ def test_set_land_table(session):
     same = edit(session, "set_land_table", neighborhood=A, table=lake_json(session), rationale=WHY)
     assert same["changed"] is False and session.redo_label() is not None and same["revision"] == session.revision
     removed = edit(session, "set_land_table", neighborhood=A, table=None, rationale="Start over")
-    assert removed["changed"] and removed["land_table"] is None and removed["land_values"]["valued"] == 0
-    assert removed["metrics"]["has_land_table"] is False
+    assert removed["changed"] and removed["table_hash"] is None and removed["summary"]["valued"] == 0
+    assert removed["summary"]["total_land_value"] is None and removed["summary"]["sales"] == 0
     assert session.neighborhoods.neighborhoods[A].table is None
 
 
@@ -735,6 +786,11 @@ def test_set_land_table_refusals_change_nothing(session):
             edit(session, "set_land_table", neighborhood=A, table=good, rationale=rationale)
     with pytest.raises(ToolError, match="needs rationale"):
         edit(session, "set_land_table", neighborhood=A, table=good)
+    with pytest.raises(ToolError, match="needs session"):
+        tools.call(tools.spec("set_land_table"), Context(session, access=tools.FULL),
+                   {"neighborhood": A, "table": good, "rationale": WHY})
+    with pytest.raises(ToolError, match="you gave session 7, but the open session is 1.*Call get_session"):
+        edit(session, "set_land_table", neighborhood=A, table=good, rationale=WHY, session_id=7)
     with pytest.raises(ToolError, match="no neighborhood 42"):
         edit(session, "set_land_table", neighborhood=42, table=good, rationale=WHY)
     with pytest.raises(ToolError, match=f"changed since revision {before[0] - 1} .it is now {before[0]}."):
@@ -801,6 +857,7 @@ def test_undo_own_action(session):
     jsonschema.validate(result, tools.spec("undo_own_action").output_schema)
     assert result["undone"] == "Edit Land Table (Test Model)" and result["rationale"] == "second"
     assert result["neighborhoods"] == [{"id": A, "name": "A"}] and result["revision"] == start + 1
+    assert result["neighborhoods_total"] == 1
     assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 3.0)
     assert result["undo"] == "Edit Land Table (Test Model)"
     assert edit(session, "undo_own_action")["rationale"] == "first"  # steps back through its own edits
@@ -860,3 +917,458 @@ def test_the_user_s_actions_carry_no_origin(session):
     assert session.last_action().origin is None and session.last_action().described() == "Edit Land Table"
     params = session.journal.conn.execute("SELECT params FROM actions ORDER BY seq DESC").fetchone()[0]
     assert "origin" not in json.loads(params)
+
+
+# --- Session id, size budget ---------------------------------------------------------------------
+
+
+def test_every_result_names_the_session(session):
+    assert run(session, "get_session")["session"] == 1
+    other = Context(session, session_id=12)
+    assert tools.call(tools.spec("list_fields"), other, {})["session"] == 12
+    # An editing tool is refused for any other session's id, before anything is looked at.
+    before = snapshot(session)
+    stale = Context(session, access=tools.FULL, session_id=12)
+    with pytest.raises(ToolError, match="Nothing was changed: you gave session 11, but the open session is 12"):
+        edit(session, "undo_own_action", context=stale, session_id=11)
+    with pytest.raises(ToolError, match="session must be a whole number"):
+        edit(session, "undo_own_action", context=stale, session_id="12")
+    assert_unchanged(session, before)
+    assert "session" in tools.INSTRUCTIONS and "One writer" in tools.INSTRUCTIONS and "Ask first" in tools.INSTRUCTIONS
+
+
+def test_rows_are_held_to_a_size_budget(session, monkeypatch):
+    whole = run(session, "query_sales", limit=120)
+    assert len(whole["sales"]) == 120 and whole["truncated"] is None
+    monkeypatch.setattr(tools, "MAX_ROWS_CHARS", 3000)
+    cut = run(session, "query_sales", limit=120, offset=10)
+    kept = len(cut["sales"])
+    assert 0 < kept < 110 and cut["total"] == 120  # the total still counts every match
+    assert len(json.dumps(cut["sales"])) <= 3000 + 2 * kept
+    assert f"Showing {kept} of the 110 rows asked for" in cut["truncated"]
+    assert f"Continue with offset {10 + kept}" in cut["truncated"]
+    rest = run(session, "query_sales", limit=120, offset=10 + kept)
+    assert rest["sales"][0]["sale_id"] == 10 + kept  # nothing is skipped
+    monkeypatch.setattr(tools, "MAX_ROWS_CHARS", 1)
+    assert len(run(session, "list_neighborhoods")["neighborhoods"]) == 1  # always at least one row
+    assert {s.name for s in tools.SPECS if s.rows} == {
+        "list_neighborhoods", "list_neighborhood_metrics", "query_parcels", "query_sales", "split_check",
+        "summarize_parcels", "summarize_sales", "preview_land_tables", "set_land_tables"}
+
+
+def test_metrics_leave_out_units_with_no_evidence(session, tmp_path):
+    assert [u["unit"] for u in run(session, "get_metrics", neighborhood=A)["metrics"]["evidence"]["units"]] == [
+        "Lot", "Area"]
+    bare = parcel_only_session(tmp_path / "..")
+    assert run(bare, "get_metrics", neighborhood=0)["metrics"]["evidence"]["units"] == []
+
+
+# --- Data mappings and sale dates ------------------------------------------------------------------
+
+
+def test_data_mappings(session, tmp_path):
+    result = run(session, "get_data_mappings")
+    assert [(f["file"], f["roles"], f["key_column"]) for f in result["files"]] == [
+        ("parcels.parquet", ["parcels"], "key"), ("sales.csv", ["sales"], None)]
+    assert result["files"][0]["path"] == session.dataset.config.parcel_file
+    assert result["parcel_key"] == {"file": "parcels.parquet", "column": "key"}
+    assert result["sales"] == {
+        "file": "sales.csv", "parcel_key": "key", "price": "price", "date": "date", "date_format": None,
+        "vacant": "vacant", "vacant_values": ["Y"], "dates_readable": True, "first_date": "2024-01-15",
+        "last_date": "2024-11-20"}
+    assert result["units"] == [{"unit": "Area", "file": "parcels.parquet", "column": "area"}]
+    assert result["depreciated_cost"] == [{"file": "parcels.parquet", "column": "cost"}]
+    assert result["roll_land_value"] == [{"file": "parcels.parquet", "column": "roll_land"}]
+    assert result["replacement_cost"] == [] and result["cleaning"] == []
+    assert result["neighborhood_codes"] == {"file": "parcels.parquet", "column": "nbhd"}
+
+    bare = run(parcel_only_session(tmp_path / ".."), "get_data_mappings")
+    assert bare["sales"] is None and bare["units"] == [] and bare["neighborhood_codes"] is None
+
+
+def test_query_sales_by_date(session):
+    window = run(session, "query_sales", date_from="2024-03-01", date_to="2024-05-31", limit=500)
+    assert window["total"] == 40 and {s["date"][:7] for s in window["sales"]} == {"2024-03", "2024-05"}
+    assert run(session, "query_sales", date_from="2024-11-16")["total"] == 10  # the 15th is before it
+    assert run(session, "query_sales", date_to="2024-01-15", type="vacant")["total"] == 10  # inclusive
+    with pytest.raises(ToolError, match="date_from must be a date like 2024-03-31"):
+        run(session, "query_sales", date_from="March")
+
+
+# --- Neighborhood filters and roll columns ------------------------------------------------------------
+
+
+def test_neighborhood_filters(session):
+    child = session.create_neighborhood(A, np.arange(0, 10))  # "N3", with A's table
+    lake = {"terms": [{"field": "view", "op": "in", "values": ["LAKE"]}]}
+    for name, key in (("list_neighborhoods", "neighborhoods"), ("list_neighborhood_metrics", "rows")):
+        def ids(**arguments):
+            return [row["id"] for row in run(session, name, **arguments)[key]]  # noqa: B023
+
+        assert ids() == [ROOT, A, B, child]
+        assert ids(within=A) == [A, child] and ids(within=B) == [B]
+        assert ids(name_contains="n3") == [child]
+        assert ids(has_table=True) == [A, child] and ids(has_table=False) == [ROOT, B]
+        assert ids(within=A, has_table=False) == []
+        # A place: the neighborhoods with parcels matching a filter, and how many match in each.
+        rows = run(session, name, parcel_filter=lake)[key]
+        assert [(r["id"], r["matching_parcels"]) for r in rows] == [(A, 16), (B, 10), (child, 4)]
+        assert run(session, name, parcel_filter=lake, has_table=True)["total"] == 2
+        with pytest.raises(ToolError, match="not a known field"):
+            run(session, name, parcel_filter={"terms": [{"field": "city", "op": "in", "values": ["X"]}]})
+        with pytest.raises(ToolError, match="has_table must be true or false"):
+            run(session, name, has_table="yes")
+    assert run(session, "list_neighborhood_metrics", within=A)["all_neighborhoods"] == 4
+    assert [n["id"] for n in run(session, "list_neighborhoods", parent=ROOT, has_table=True)["neighborhoods"]] == [A]
+
+
+def test_roll_columns(session):
+    plain = run(session, "list_neighborhood_metrics")["rows"][A]
+    assert "roll" not in plain  # off unless asked for
+    rows = run(session, "list_neighborhood_metrics", include_roll=True)["rows"]
+    expected = compute(session, session.neighborhoods.assignment == A, "Area")
+    assert rows[A]["roll"] == serialize.headline(expected.roll.roll_ratio)
+    assert rows[B]["roll"]["sales"] == 20 and rows[B]["sales"] == 0  # the roll values B; no land table does
+    # "Where am I worse than the roll?" is one call.
+    session.set_land_table(A, lake_table(session, 2.0, 3.0))  # a lake premium far too high: a worse COD
+    worst = run(session, "list_neighborhood_metrics", sort_by="cod_vs_roll", descending=True, include_roll=True)
+    first = worst["rows"][0]
+    assert first["id"] == A and first["cod"] > first["roll"]["cod"]
+    assert [r["id"] for r in worst["rows"][1:]] == [ROOT, B]  # no comparison to make: last
+    table = neighborhood_table(session)
+    assert table[A].roll_ratio == compute(session, session.neighborhoods.assignment == A, "Area").roll.roll_ratio
+
+
+# --- Arithmetic across neighborhoods -----------------------------------------------------------------
+
+
+def test_ratio_studies_match_compute(session):
+    model = session.neighborhoods
+    for index in (A, B):
+        mask = model.assignment == index
+        m = compute(session, mask)
+        assert ratio_studies(session, mask) == (m.ratio, m.roll.roll_ratio)
+        assert ratio_by_neighborhood(session, [A, B])[index] == m.ratio
+    land = session.land_values * 2
+    assert ratio_studies(session, model.assignment == A, land)[0].median == pytest.approx(
+        2 * compute(session, model.assignment == A).ratio.median)
+
+
+def test_pooled_ratio_study(session):
+    session.set_land_table(B, LandTable("Area", FlatRate(2.2)))
+    everything = np.ones(120, dtype=bool)
+    study, roll = ratio_studies(session, everything)
+    pooled = run(session, "pooled_ratio_study", neighborhoods=[A, B])
+    assert pooled["neighborhoods"] == 2 and pooled["parcels"] == 120 and pooled["vacant_sales"] == 60
+    assert pooled["ratio_study"] == {"land_tables": serialize.jsonable(serialize.ratio_study(study)),
+                                     "previous_roll": serialize.jsonable(serialize.ratio_study(roll))}
+    assert pooled["ratio_study"]["land_tables"]["n"] == 60 and pooled["without_land_table"] == 0
+    ratios = improved_land_ratios(session, everything)
+    assert pooled["improved"] == {"sales": 60, "median_land_ratio": round(float(np.median(ratios)), 4)}
+    # The same set, named other ways.
+    for arguments in ({}, {"neighborhoods": [ROOT], "include_children": True}, {"within": ROOT}):
+        assert run(session, "pooled_ratio_study", **arguments)["ratio_study"] == pooled["ratio_study"]
+    one = run(session, "pooled_ratio_study", neighborhoods=[A])
+    assert one["ratio_study"]["land_tables"]["median"] == compute(session, session.neighborhoods.assignment == A
+                                                                  ).ratio.median
+    # Only the root is without a table, and it has no parcels of its own: an empty pool, not an error.
+    empty = run(session, "pooled_ratio_study", has_table=False)
+    assert (empty["neighborhoods"], empty["without_land_table"], empty["parcels"]) == (1, 1, 0)
+    assert empty["ratio_study"]["land_tables"] == {"n": 0, "median": None, "cod": None, "prd": None, "prb": None,
+                                                   "highlighted": []}
+    assert empty["improved"] == {"sales": 0, "median_land_ratio": None}
+    with pytest.raises(ToolError, match="no neighborhood 9"):
+        run(session, "pooled_ratio_study", neighborhoods=[A, 9])
+
+
+def test_groupby():
+    groups = groupby.by_category(np.array(["b", None, "a", "b"], dtype=object))
+    assert groups.labels == ["a", "b"] and groups.codes.tolist() == [1, -1, 0, 1] and groups.sizes().tolist() == [1, 2]
+    assert [m.tolist() for m in groupby.members(groups)] == [[2], [0, 3]]
+    bins = groupby.by_quantile(np.array([1.0, 2.0, 3.0, 4.0, np.nan, 5.0, 6.0, 7.0, 8.0]), 4)
+    assert bins.ordered and len(bins.labels) == 4 and bins.sizes().tolist() == [2, 2, 2, 2]
+    assert bins.codes.tolist() == [0, 0, 1, 1, -1, 2, 2, 3, 3] and bins.labels[0] == "1 to 2.75"
+    assert len(groupby.by_quantile(np.array([5.0, 5.0, 5.0]), 4).labels) == 1  # nothing to cut
+    assert groupby.by_quantile(np.array([np.nan]), 4).labels == []
+    s = groupby.summarize(np.array([1.0, 2.0, 3.0, np.nan]))
+    assert (s.n, s.median, s.mean, s.total) == (3, 2.0, 2.0, 6.0) and groupby.summarize(np.array([np.nan])) is None
+
+    import datetime
+
+    import polars as pl
+    dates = pl.Series([datetime.date(2024, 5, 1), None, datetime.date(2023, 12, 31), datetime.date(2024, 6, 30)])
+    assert groupby.by_period(dates, "year").labels == ["2023", "2024"]
+    quarters = groupby.by_period(dates, "quarter")
+    assert quarters.labels == ["2023-Q4", "2024-Q2"] and quarters.codes.tolist() == [1, -1, 0, 1]
+    assert groupby.by_period(dates, "month").labels == ["2023-12", "2024-05", "2024-06"]
+    with pytest.raises(ValueError, match="not read as dates"):
+        groupby.by_period(pl.Series(["2024-05-01"]), "year")
+
+
+def test_summarize_parcels(session):
+    lake = session.dataset.characteristic(view_key(session)) == "LAKE"
+    by_view = run(session, "summarize_parcels", group_by="view", value="land_value")
+    assert (by_view["group_by"], by_view["value"], by_view["parcels"], by_view["ungrouped"]) == (
+        "view", "land_value", 120, 0)
+    assert [(g["group"], g["parcels"], g["share"]) for g in by_view["groups"]] == [("NONE", 90, 0.75),
+                                                                                   ("LAKE", 30, 0.25)]
+    expected = groupby.summarize(session.land_values[lake])
+    assert by_view["groups"][1]["value"] == {
+        "n": 20, "median": round(expected.median, 4), "q25": round(expected.q25, 4), "q75": round(expected.q75, 4),
+        "mean": round(expected.mean, 4), "total": round(expected.total, 4)}  # 20 of the 30: B has no values
+    assert run(session, "summarize_parcels", group_by="view", sort_by="group")["groups"][0]["group"] == "LAKE"
+    assert run(session, "summarize_parcels", group_by="view")["groups"][0]["value"] is None  # counts only
+
+    by_hood = run(session, "summarize_parcels", group_by="neighborhood", value="Area")
+    assert [(g["neighborhood"], g["parcels"]) for g in by_hood["groups"]] == [({"id": A, "name": "A"}, 80),
+                                                                             ({"id": B, "name": "B"}, 40)]
+    area = session.dataset.unit_values("Area")
+    assert by_hood["groups"][0]["value"]["median"] == float(np.median(area[:80]))
+
+    by_age = run(session, "summarize_parcels", group_by="age", bins=4, neighborhood=A, value="roll_change",
+                 filter={"terms": [{"field": "view", "op": "in", "values": ["NONE"]}]})
+    assert by_age["parcels"] == 60 and sum(g["parcels"] for g in by_age["groups"]) == 60
+    assert by_age["total"] <= 4 and all(" to " in g["group"] for g in by_age["groups"])
+    assert [g["group"] for g in by_age["groups"]] == sorted(
+        (g["group"] for g in by_age["groups"]), key=lambda label: float(label.split(" to ")[0]))  # in bin order
+    roll = session.dataset.float_column("roll_land_value")
+    change = (session.land_values / roll - 1)[:80][~lake[:80]]
+    assert sum(g["value"]["total"] for g in by_age["groups"]) == pytest.approx(change.sum(), abs=1e-3)
+    assert run(session, "summarize_parcels", group_by="view", limit=1, offset=1)["groups"][0]["group"] == "LAKE"
+    with pytest.raises(ToolError, match="bins must be from 2 to 10"):
+        run(session, "summarize_parcels", group_by="age", bins=40)
+    with pytest.raises(ToolError, match="value 'view' is not a known field"):
+        run(session, "summarize_parcels", group_by="age", value="view")
+
+
+def test_summarize_sales(session):
+    everything = np.ones(120, dtype=bool)
+    by_type = run(session, "summarize_sales", group_by="type")
+    assert by_type["sales"] == 120 and [(g["group"], g["sales"]) for g in by_type["groups"]] == [("vacant", 60),
+                                                                                                 ("improved", 60)]
+    vacant, improved = by_type["groups"]
+    study, roll = ratio_studies(session, everything)
+    assert vacant["vacant"] == serialize.headline(study) and vacant["improved"] == {"sales": 0,
+                                                                                    "median_land_ratio": None}
+    assert vacant["previous_roll_median"] == round(roll.median, 4)
+    ratios = improved_land_ratios(session, everything)
+    assert improved["improved"] == {"sales": 40, "median_land_ratio": round(float(np.median(ratios)), 4)}  # valued
+    assert improved["vacant"]["sales"] == 0
+
+    by_quarter = run(session, "summarize_sales", group_by="quarter")
+    assert [(g["group"], g["sales"]) for g in by_quarter["groups"]] == [
+        ("2024-Q1", 40), ("2024-Q2", 20), ("2024-Q3", 40), ("2024-Q4", 20)]  # oldest first
+    assert sum(g["vacant"]["sales"] for g in by_quarter["groups"]) == study.n
+    assert [g["group"] for g in run(session, "summarize_sales", group_by="year")["groups"]] == ["2024"]
+    months = run(session, "summarize_sales", group_by="month", date_from="2024-03-01", date_to="2024-05-31",
+                 neighborhood=A)
+    assert [(g["group"], g["sales"]) for g in months["groups"]] == [("2024-03", 14), ("2024-05", 14)]
+
+    by_hood = run(session, "summarize_sales", group_by="neighborhood", sort_by="median")
+    a, b = by_hood["groups"]
+    assert (a["neighborhood"], a["sales"], b["neighborhood"]["id"]) == ({"id": A, "name": "A"}, 80, B)
+    assert a["vacant"] == serialize.headline(compute(session, session.neighborhoods.assignment == A).ratio)
+    assert b["vacant"]["median"] is None and b["previous_roll_median"] is not None  # no table in B; the roll has one
+    by_view = run(session, "summarize_sales", group_by="view", neighborhood=A)
+    assert [(g["group"], g["sales"]) for g in by_view["groups"]] == [("NONE", 60), ("LAKE", 20)]
+
+    # Disqualified sales are left out, as everywhere.
+    session.set_sale_flags(np.array([0, 1]), DISQUALIFIED)
+    assert run(session, "summarize_sales", group_by="type")["sales"] == 118
+
+
+def test_summarize_sales_needs_real_dates(tmp_path):
+    bare = parcel_only_session(tmp_path)
+    assert run(bare, "summarize_sales", group_by="year")["groups"] == []
+
+
+# --- Solving for the rate ---------------------------------------------------------------------------
+
+
+def test_solve_rate_puts_the_median_on_target(session):
+    model = session.neighborhoods
+    mask = model.assignment == A
+    table = lake_table(session, 99.0)  # its own rate is ignored
+    for target in (1.0, 0.95):
+        on_vacant, on_improved = solve_rate(session, A, table, target)
+        assert on_vacant.n == 40 and on_improved.n == 40 and on_vacant.problem is None
+        land = preview(session, A, lake_table(session, on_vacant.rate)).land
+        assert ratio_studies(session, mask, land)[0].median == pytest.approx(target, abs=1e-9)
+        land = preview(session, A, lake_table(session, on_improved.rate)).land
+        assert float(np.median(improved_land_ratios(session, mask, land))) == pytest.approx(target, abs=1e-9)
+    assert on_improved.rate > on_vacant.rate  # the fixture's improved sales carry a premium over cost
+
+    # With an addition the ratio is no longer proportional to the rate: found by bisection.
+    lake = Condition(view_key(session), IN, values=("LAKE",))
+    with_addition = LandTable("Area", FlatRate(0.0), (Adjustment(lake, ADD, 3000.0, "Lake"),))
+    solved = solve_rate(session, A, with_addition)[0]
+    land = preview(session, A, LandTable("Area", FlatRate(solved.rate), with_addition.adjustments)).land
+    assert ratio_studies(session, mask, land)[0].median == pytest.approx(1.0, abs=1e-6)
+
+    assert _solve_rate(np.zeros(0), np.zeros(0), 1.0).problem.startswith("No usable sales")
+    assert "additions alone" in _solve_rate(np.array([1.0, 1.0]), np.array([5.0, 5.0]), 1.0).problem
+    assert "No rate reaches" in _solve_rate(np.array([0.0, 0.0, 1.0]), np.array([0.1, 0.1, 0.1]), 1.0).problem
+    assert "no value at any rate" in _solve_rate(np.array([0.0, 0.0, 1.0]), np.zeros(3), 1.0).problem
+    assert "negative multiplier" in _solve_rate(np.array([-1.0, 1.0]), np.zeros(2), 1.0).problem
+
+
+def test_solve_rate_tool(session):
+    on_vacant, on_improved = solve_rate(session, A, lake_table(session))
+    result = run(session, "solve_rate", neighborhood=A)
+    assert (result["unit"], result["adjustments"], result["target"], result["current_rate"]) == ("Area", 1, 1.0, 2.0)
+    assert result["vacant"]["rate"] == on_vacant.rate and result["improved"]["rate"] == on_improved.rate
+    assert result["vacant"]["sales"] == 40 and result["vacant"]["few_sales"] is False
+    # Each answer shows both markets at that rate, so neither is taken on faith.
+    assert result["vacant"]["at_this_rate"]["vacant"]["median"] == 1.0
+    assert result["improved"]["at_this_rate"]["improved"]["median_land_ratio"] == pytest.approx(1.0)
+    assert result["vacant"]["at_this_rate"]["improved"]["median_land_ratio"] < 1.0
+    assert result["improved"]["at_this_rate"]["vacant"]["median"] > 1.0
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session) and session.revision == 2  # no change
+
+    with pytest.raises(ToolError, match="no land table. Pass table"):
+        run(session, "solve_rate", neighborhood=B)
+    b = run(session, "solve_rate", neighborhood=B, table={"unit": "Area"})
+    assert b["current_rate"] is None and b["vacant"]["sales"] == 20 and 1.5 < b["vacant"]["rate"] < 3
+    with pytest.raises(ToolError, match="unit 'Acres' is not one of"):
+        run(session, "solve_rate", neighborhood=A, table={"unit": "Acres"})
+    with pytest.raises(ToolError, match="target must be a number above 0"):
+        run(session, "solve_rate", neighborhood=A, target=0)
+
+    # Few sales and markets that disagree are said, not left to be noticed.
+    session.set_sale_flags(np.arange(0, 74, 2), DISQUALIFIED)  # leaves A three vacant sales
+    thin = run(session, "solve_rate", neighborhood=A)
+    assert thin["vacant"]["few_sales"] is True and any("Only 3 vacant sales" in note for note in thin["notes"])
+    apart = run(session, "solve_rate", neighborhood=ROOT, table={"unit": "Lot"})
+    assert apart["vacant"]["problem"] and apart["vacant"]["rate"] is None and apart["vacant"]["at_this_rate"] is None
+
+
+# --- Batches ----------------------------------------------------------------------------------------
+
+
+def batch(session, rate=2.5):
+    template = {k: v for k, v in lake_json(session).items() if k != "rate"}
+    return {"tables": {"lake": template, "lot": {"unit": "Lot", "rate": {"type": "flat", "rate": 20000}}},
+            "edits": [{"neighborhood": A, "table": "lake", "rate": rate}, {"neighborhood": B, "table": "lot"}]}
+
+
+def test_preview_land_tables(session):
+    jsonschema = pytest.importorskip("jsonschema")
+    before = snapshot(session)
+    result = run(session, "preview_land_tables", **batch(session))
+    jsonschema.validate(result, tools.spec("preview_land_tables").output_schema)
+    assert result["valid"] is True and result["errors"] == [] and (result["edits"], result["changed"]) == (2, 2)
+    a, b = result["neighborhoods"]
+    one = preview(session, A, lake_table(session, 2.5))  # the same as previewing each alone
+    assert a == {"id": A, "name": "A", "changed": True, "parcels": 80,
+                 "table_hash": serialize.table_hash(lake_table(session, 2.5)),
+                 "median_before": round(compute(session, session.neighborhoods.assignment == A).ratio.median, 4),
+                 **serialize.headline(one.metrics.ratio)}
+    assert b["median_before"] is None and b["sales"] == 20 and b["median"] == round(
+        preview(session, B, LandTable("Lot", FlatRate(20000.0))).metrics.ratio.median, 4)
+    assert result["pooled"]["before"]["n"] == 40 and result["pooled"]["after"]["n"] == 60
+    assert_unchanged(session, before)
+
+    same = run(session, "preview_land_tables", tables=batch(session)["tables"],
+               edits=[{"neighborhood": A, "table": "lake", "rate": 2.0}])
+    assert same["changed"] == 0 and same["neighborhoods"][0]["changed"] is False
+    assert same["pooled"]["before"] == same["pooled"]["after"]
+
+    wrong = run(session, "preview_land_tables", tables={"bad": {"unit": "Acres"}, "norate": {"unit": "Lot"}},
+                edits=[{"neighborhood": A, "table": "bad"}, {"neighborhood": B, "table": "norate"},
+                       {"neighborhood": B, "table": None}, {"neighborhood": 40, "table": None},
+                       {"neighborhood": ROOT, "table": "nope"}, {"neighborhood": ROOT}])
+    assert wrong["valid"] is False and wrong["neighborhoods"] == [] and wrong["pooled"] is None
+    text = " | ".join(wrong["errors"])
+    for expected in ('Table "bad": unit \'Acres\' is not one of', 'Edit 2 (neighborhood 2, B): no rate. Table "norate"',
+                     "Edit 3 (neighborhood 2, B): this neighborhood is in the batch more than once",
+                     "Edit 4: There is no neighborhood 40", "table must be the name of one of tables (bad, norate)",
+                     'Edit 6 must be an object with "neighborhood" and "table"'):
+        assert expected in text, expected
+    assert len(wrong["errors"]) == 6  # every problem at once, and no second error for the bad table's edit
+
+
+def test_set_land_tables_is_one_action(session, tmp_path):
+    from land_painter.session import Session
+
+    jsonschema = pytest.importorskip("jsonschema")
+    start, journal = session.revision, session.journal.length
+    previewed = run(session, "preview_land_tables", **batch(session))
+    result = edit(session, "set_land_tables", rationale=WHY, **batch(session))
+    jsonschema.validate(result, tools.spec("set_land_tables").output_schema)
+    tables = session.neighborhoods.neighborhoods
+    assert tables[A].table == lake_table(session, 2.5) and tables[B].table == LandTable("Lot", FlatRate(20000.0))
+    # What the preview said is what happened.
+    assert {k: result[k] for k in ("edits", "changed", "pooled", "neighborhoods")} == {
+        k: previewed[k] for k in ("edits", "changed", "pooled", "neighborhoods")}
+    # One action, attributed, however many neighborhoods.
+    assert (session.revision, session.journal.length) == (start + 1, journal + 1) and result["revision"] == start + 1
+    action = session.last_action()
+    assert isinstance(action, SetLandTables) and action.neighborhoods == [A, B]
+    assert action.origin == {"actor": "model", "client": "Test Model", "rationale": WHY}
+    assert result["undo"] == session.undo_label() == "Edit 2 Land Tables (Test Model)"
+
+    session.undo()  # the user's one Ctrl+Z takes back all of it
+    assert tables[A].table == lake_table(session) and tables[B].table is None
+    session.redo()
+    undone = edit(session, "undo_own_action")  # and so does the model's
+    assert undone["undone"] == "Edit 2 Land Tables (Test Model)" and undone["neighborhoods_total"] == 2
+    assert [n["id"] for n in undone["neighborhoods"]] == [A, B]
+    assert tables[A].table == lake_table(session) and tables[B].table is None
+
+    # Neighborhoods that already have their table are not part of the action.
+    partly = edit(session, "set_land_tables", rationale=WHY, **batch(session, rate=2.0))
+    assert partly["changed"] == 1 and [n["changed"] for n in partly["neighborhoods"]] == [False, True]
+    assert session.last_action().neighborhoods == [B] and partly["undo"] == "Edit Land Table (Test Model)"
+    revision = session.revision
+    nothing = edit(session, "set_land_tables", rationale=WHY, **batch(session, rate=2.0))
+    assert nothing["changed"] == 0 and session.revision == revision  # nothing recorded
+
+    # It replays from the session file like any other action.
+    edit(session, "set_land_tables", rationale=WHY, tables={},
+         edits=[{"neighborhood": A, "table": None}, {"neighborhood": B, "table": None}])
+    path = tmp_path / "saved.lpsession"
+    session.save_as(path)
+    session.journal.conn.close()
+    reopened = Session.open(path)
+    assert [n.table for n in reopened.neighborhoods.neighborhoods] == [None, None, None]
+    assert reopened.undo_label() == "Edit 2 Land Tables (Test Model)"
+    reopened.undo()
+    assert reopened.neighborhoods.neighborhoods[A].table == lake_table(session)
+    assert reopened.neighborhoods.neighborhoods[B].table == LandTable("Lot", FlatRate(20000.0))
+    reopened.journal.conn.close()
+
+
+def test_set_land_tables_is_all_or_nothing(session, monkeypatch):
+    before = snapshot(session)
+    good = batch(session)
+    with pytest.raises(ToolError, match="Nothing was changed: .*no neighborhood 40") as refusal:
+        edit(session, "set_land_tables", rationale=WHY, tables=good["tables"],
+             edits=[*good["edits"], {"neighborhood": 40, "table": "lot"}, {"neighborhood": ROOT, "table": "x"}])
+    assert "table must be the name of one of tables" in str(refusal.value)  # every problem, not the first
+    with pytest.raises(ToolError, match="rationale is required"):
+        edit(session, "set_land_tables", rationale=" ", **good)
+    with pytest.raises(ToolError, match="edits must list at least one"):
+        edit(session, "set_land_tables", rationale=WHY, tables=good["tables"], edits=[])
+    with pytest.raises(ToolError, match="rate must be a number, 0 or more"):
+        edit(session, "set_land_tables", rationale=WHY, tables=good["tables"],
+             edits=[{"neighborhood": A, "table": "lake", "rate": -1}])
+    with pytest.raises(ToolError, match="a rate needs a table"):
+        edit(session, "set_land_tables", rationale=WHY, edits=[{"neighborhood": A, "table": None, "rate": 2}])
+    # The user's unapplied edits on any neighborhood in the batch hold back all of it.
+    editing = Context(session, access=tools.FULL, unapplied=B)
+    with pytest.raises(ToolError, match="the user is editing the land table of B"):
+        edit(session, "set_land_tables", rationale=WHY, context=editing, **good)
+    monkeypatch.setattr(tools, "MAX_BATCH", 1)
+    with pytest.raises(ToolError, match="at most 1 edits .got 2.: split it"):
+        edit(session, "set_land_tables", rationale=WHY, **good)
+    assert_unchanged(session, before)
+
+
+def test_set_land_tables_action_round_trips(session):
+    lake, lot = lake_table(session), LandTable("Lot", FlatRate(1.0))
+    action = SetLandTables([A, B, ROOT], [lake, None, lake], [lot, lot, None])
+    params, data = action.to_record()
+    assert len(params["distinct"]) == 3 and data is None  # each table stored once
+    again = decode("set_land_tables", json.loads(json.dumps(params)), None)
+    assert again == action and again.title() == "Edit 3 Land Tables"
+    assert SetLandTables([A], [None], [lake]).title() == "Edit Land Table"

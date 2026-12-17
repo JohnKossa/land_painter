@@ -36,10 +36,14 @@ class Action:
     # action's own params (see ``Journal``); it plays no part in applying or reverting.
     origin: dict | None = None
 
+    def title(self) -> str:
+        """What this action did, for the Undo/Redo menu: the label, unless an action can say more."""
+        return self.label
+
     def described(self) -> str:
-        """The label, with who made it when that wasn't the user: "Edit Land Table (Claude Code)"."""
+        """The title, with who made it when that wasn't the user: "Edit Land Table (Claude Code)"."""
         client = (self.origin or {}).get("client")
-        return f"{self.label} ({client})" if client else self.label
+        return f"{self.title()} ({client})" if client else self.title()
 
     def apply(self, state: State) -> None:
         raise NotImplementedError
@@ -301,6 +305,53 @@ class ApplyTableToChildren(Action):
     def from_record(cls, params: dict, data: bytes | None) -> ApplyTableToChildren:
         tables = [LandTable.from_dict(d) for d in params["previous_tables"]]
         return cls(params["children"], LandTable.from_dict(params["table"]), [tables[i] for i in params["previous"]])
+
+
+@register
+@dataclass
+class SetLandTables(Action):
+    """Set the land tables of several neighborhoods as one undo step (a batch edit)."""
+
+    kind: ClassVar[str] = "set_land_tables"
+    label: ClassVar[str] = "Edit Land Tables"
+
+    neighborhoods: list[int]
+    tables: list[LandTable | None]
+    previous: list[LandTable | None]
+
+    def title(self) -> str:
+        n = len(self.neighborhoods)
+        return f"Edit {n:,} Land Tables" if n != 1 else SetLandTable.label
+
+    def apply(self, state: State) -> None:
+        for neighborhood, table in zip(self.neighborhoods, self.tables):
+            state.neighborhoods.neighborhoods[neighborhood].table = table
+
+    def revert(self, state: State) -> None:
+        for neighborhood, table in zip(self.neighborhoods, self.previous):
+            state.neighborhoods.neighborhoods[neighborhood].table = table
+
+    def to_record(self) -> tuple[dict, bytes | None]:
+        # A batch usually repeats a few distinct tables (new and previous); store each once.
+        distinct: list[dict | None] = []
+
+        def refs(tables: list[LandTable | None]) -> list[int]:
+            found = []
+            for table in tables:
+                d = _table_dict(table)
+                if d not in distinct:
+                    distinct.append(d)
+                found.append(distinct.index(d))
+            return found
+
+        return {"neighborhoods": self.neighborhoods, "tables": refs(self.tables),
+                "previous": refs(self.previous), "distinct": distinct}, None
+
+    @classmethod
+    def from_record(cls, params: dict, data: bytes | None) -> SetLandTables:
+        distinct = [LandTable.from_dict(d) for d in params["distinct"]]
+        return cls(params["neighborhoods"], [distinct[i] for i in params["tables"]],
+                   [distinct[i] for i in params["previous"]])
 
 
 @register

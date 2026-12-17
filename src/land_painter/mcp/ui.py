@@ -9,7 +9,7 @@ the current window. The rest of the app touches this package at one point only:
 The server is off until the user turns it on from the menu, each time the app runs. Nothing
 else starts it: no launch flag, no environment variable, no saved setting. What is saved (in
 ``%LOCALAPPDATA%\\LandPainter\\mcp.json``) is the port and the token, so a client is configured
-once, and that the use-at-your-own-risk notice has been read.
+once, that the use-at-your-own-risk notice has been read, and the last session id given out.
 """
 
 from __future__ import annotations
@@ -85,6 +85,7 @@ class Settings:
     port: int = DEFAULT_PORT
     token: str = ""
     notice_read: bool = False
+    last_session: int = 0  # the last session id given to a model (see ``Connections.context``)
 
     @classmethod
     def load(cls, path: Path) -> Settings:
@@ -97,17 +98,22 @@ class Settings:
         port, token = data.get("port"), data.get("token")
         settings = cls(port if isinstance(port, int) and 1024 <= port <= 65535 else DEFAULT_PORT,
                        token if isinstance(token, str) and len(token) >= 16 else "",
-                       data.get("notice_read") is True)
+                       data.get("notice_read") is True, cls.session_counter(data))
         if not settings.token:
             settings.token = secrets.token_urlsafe(32)
             settings.save(path)
         return settings
 
+    @staticmethod
+    def session_counter(data) -> int:
+        value = data.get("last_session") if isinstance(data, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
     def save(self, path: Path) -> None:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"port": self.port, "token": self.token, "notice_read": self.notice_read},
-                                       indent=2), encoding="utf-8")
+            path.write_text(json.dumps({"port": self.port, "token": self.token, "notice_read": self.notice_read,
+                                        "last_session": self.last_session}, indent=2), encoding="utf-8")
         except OSError:
             pass  # not fatal: the token then lasts for this run only
 
@@ -148,6 +154,7 @@ class Connections(QObject):
         self._revision_offset = 0
         self._revision_session = None
         self._revision_seen = 0
+        self._session_id = 0  # of ``_revision_session``; see ``_next_session_id``
 
     @property
     def settings(self) -> Settings:
@@ -230,11 +237,27 @@ class Connections(QObject):
                 # edit, which moved the old session's counter one beyond what was read here.
                 self._revision_offset = self._revision_seen + 2
             self._revision_session = session
+            self._session_id = self._next_session_id()
         self._revision_seen = self._revision_offset + session.revision
         panel = getattr(window, "land_panel", None)
         return Context(session, self._revision_offset, self.access, window.selected,
                        panel.neighborhood if panel is not None and panel.dirty else None,
-                       busy=self._busy(), client=self.client_name(), writer=window)
+                       busy=self._busy(), client=self.client_name(), writer=window, session_id=self._session_id)
+
+    def _next_session_id(self) -> int:
+        """A new id for a session a model is about to see for the first time: one more than the
+        last given out. A model compares ids to notice that the session it knew has been replaced
+        or reopened, and the dangerous moment is after the app restarts, so the counter is kept
+        in the settings file. The file is read again first, in case a second Land Painter has
+        counted on since."""
+        settings = self.settings
+        try:
+            on_disk = Settings.session_counter(json.loads(self.path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            on_disk = 0
+        settings.last_session = max(settings.last_session, on_disk) + 1
+        settings.save(self.path)
+        return settings.last_session
 
     @staticmethod
     def _busy() -> str | None:
