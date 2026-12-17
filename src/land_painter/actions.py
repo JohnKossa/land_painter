@@ -31,6 +31,15 @@ class Action:
     kind: ClassVar[str]
     label: ClassVar[str]  # shown in the Undo/Redo menu items
     changes_values: ClassVar[bool] = True  # whether land values must be recalculated afterwards
+    # Who made the action, when it wasn't the user at the controls: {"actor", "client",
+    # "rationale"} for an edit made by a connected AI model. The journal keeps it beside the
+    # action's own params (see ``Journal``); it plays no part in applying or reverting.
+    origin: dict | None = None
+
+    def described(self) -> str:
+        """The label, with who made it when that wasn't the user: "Edit Land Table (Claude Code)"."""
+        client = (self.origin or {}).get("client")
+        return f"{self.label} ({client})" if client else self.label
 
     def apply(self, state: State) -> None:
         raise NotImplementedError

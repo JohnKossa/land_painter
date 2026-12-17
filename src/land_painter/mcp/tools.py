@@ -3,8 +3,12 @@
 No Qt and no protocol code here. Each function reads the session through the same core
 functions the UI uses, so the model sees what the human sees, and returns plain data
 (``serialize.jsonable`` makes it JSON-safe). Each tool's input and output schema sits beside
-it. Nothing in this module changes the session: these are the Reading and Checking tools of
-MCP.md; the editing tools are a later phase.
+it.
+
+The Reading and Checking tools change nothing. The Editing tools, at the end, are refused
+unless the human has set access to Full, and make their changes through the context's
+``writer`` (the main window, in the app), so a model's edit takes the same journaled,
+undoable path as the human's and the window refreshes.
 
 Conventions (MCP.md, "Conventions"): neighborhoods are named by integer id, parcels by key,
 sales by ``sale_id`` (row index), fields by key or unambiguous label. Row tools are paged with
@@ -20,6 +24,7 @@ import numpy as np
 import polars as pl
 
 from .. import compare as cmp
+from ..actions import ApplyTableToChildren, SetLandTable
 from ..allocation import amenity_allocation
 from ..data.config import (
     CONTINUOUS,
@@ -30,7 +35,7 @@ from ..data.config import (
     ROLL_LAND,
     unit_field,
 )
-from ..land_table import ADD, LOT, MULTIPLY, components, excess_quantity
+from ..land_table import ADD, LOT, MULTIPLY, LandTable, components, excess_quantity
 from ..metrics import (
     CHD_MIN_PARCELS,
     KNOWN_GOOD_WEIGHT,
@@ -79,23 +84,58 @@ unreliable: say so rather than tuning to them.
 How to work. Start with get_session and list_neighborhood_metrics to find where to look, then \
 get_neighborhood and get_metrics. To improve a land table, try candidates with preview_land_table \
 (nothing is changed) and compare its metrics before proposing anything; rank_adjustment_candidates, \
-suggest_adjustment_amount and check_adjustment_against_market help choose adjustments. Access is \
-read-only: you cannot change the session. Tell the appraiser what you would change and what the preview \
-shows, and they make the edit.
+suggest_adjustment_amount and check_adjustment_against_market help choose adjustments.
+
+Access. get_session reports your access level, which the appraiser sets in the app and can change at any \
+time. At read_only you cannot change the session: tell the appraiser what you would change and what the \
+preview shows, and they make the edit. At full you may apply a land table with set_land_table. Preview it \
+first, change only what you were asked to, and give a rationale: the appraiser sees it, and can undo any \
+edit of yours with Ctrl+Z. An edit is refused, and can be retried later, while the appraiser has a dialog \
+open or has unapplied edits of their own on that neighborhood.
 
 Every result has a "revision" number that goes up whenever the session changes. If it has moved since \
 your last call, the appraiser changed something: re-read before relying on earlier results.\
 """
 
 
+class SessionWriter:
+    """Makes the editing tools' changes straight on a session: what they do without a window
+    (in tests). In the app the context's writer is the main window instead, with these methods."""
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def apply_land_table(self, neighborhood: int, table: LandTable | None, origin: dict) -> bool:
+        return self.session.set_land_table(neighborhood, table, origin)
+
+    def apply_table_to_children(self, neighborhood: int, origin: dict) -> int:
+        return self.session.apply_table_to_children(neighborhood, origin)
+
+    def undo_table_edit(self, origin: dict):
+        return self.session.undo()
+
+
 @dataclass
 class Context:
     """What a tool call works on. The app fills in the window state; tests need only a session."""
     session: Session
-    revision: int = 0
+    revision_offset: int = 0  # see ``revision``
     access: str = READ_ONLY
     selected: int | None = None  # the neighborhood selected in the window
     unapplied: int | None = None  # the neighborhood whose land table the human is editing, unapplied
+    busy: str | None = None  # why the app can't take an edit right now (e.g. a dialog is open)
+    client: str = "AI model"  # who is calling, for attributing edits
+    writer: object | None = None  # makes edits: the main window, or a SessionWriter when None
+
+    @property
+    def revision(self) -> int:
+        """The session's change counter as the model sees it: offset so that it keeps rising
+        when the session is replaced by another, whose own counter starts again."""
+        return self.revision_offset + self.session.revision
+
+    def __post_init__(self) -> None:
+        if self.writer is None:
+            self.writer = SessionWriter(self.session)
 
 
 @dataclass(frozen=True)
@@ -202,15 +242,38 @@ SALE_ROW = obj({
 # --- Registration ----------------------------------------------------------------------------
 
 
+EXPECTED_REVISION = described(INT, "The revision you last saw. If the session has changed since, the edit is "
+                                   "refused, so you never write over a change you haven't seen. Recommended.")
+
+
 def tool(name: str, description: str, arguments: dict | None = None, required: list[str] | None = None,
-         result: dict | None = None):
-    """Register a tool. ``arguments`` and ``result`` are the properties of its input and output."""
+         result: dict | None = None, read_only: bool = True):
+    """Register a tool. ``arguments`` and ``result`` are the properties of its input and output.
+    An editing tool (``read_only=False``) also takes ``expected_revision``."""
     def register(function):
         output = obj((result or {}) | {"revision": described(INT, "Goes up whenever the session changes")},
                      ["revision"])
-        SPECS.append(ToolSpec(name, description, function, obj(arguments, required), output))
+        accepted = (arguments or {}) | ({} if read_only else {"expected_revision": EXPECTED_REVISION})
+        SPECS.append(ToolSpec(name, description, function, obj(accepted, required), output, read_only))
         return function
     return register
+
+
+READ_ONLY_REFUSAL = (
+    "Nothing was changed: your access is read-only. The user can allow changes in Land Painter under Tools → AI "
+    "Model Connections → Access. Until then, use preview_land_table and tell the user what you would change.")
+
+
+def _check_may_edit(spec: ToolSpec, context: Context, arguments: dict) -> None:
+    """The refusals every editing tool shares. Each says nothing was changed and what to do."""
+    if context.access != FULL:
+        raise ToolError(READ_ONLY_REFUSAL)
+    if context.busy:
+        raise ToolError(f"Nothing was changed: {context.busy}. Try again when the user has finished.")
+    expected = arguments.get("expected_revision")
+    if expected is not None and _integer(expected, "expected_revision") != context.revision:
+        raise ToolError(f"Nothing was changed: the session has changed since revision {expected} (it is now "
+                        f"{context.revision}). Re-read what you are about to change, then try again.")
 
 
 def call(spec: ToolSpec, context: Context, arguments: dict) -> dict:
@@ -223,11 +286,13 @@ def call(spec: ToolSpec, context: Context, arguments: dict) -> dict:
     missing = [name for name in spec.input_schema.get("required", []) if name not in arguments]
     if missing:
         raise ToolError(f"{spec.name} needs {', '.join(missing)}.")
+    if not spec.read_only:
+        _check_may_edit(spec, context, arguments)
     try:
         result = spec.function(context, arguments)
     except validate.TableError as exc:
         raise ToolError("; ".join(exc.messages)) from None
-    result["revision"] = context.revision
+    result["revision"] = context.revision  # read afterwards: an edit has moved it
     return serialize.jsonable(result)
 
 
@@ -1283,6 +1348,122 @@ def check_adjustment_against_market(ctx: Context, arguments: dict) -> dict:
     check = amenity_allocation(session, condition, mask, controls, land, quantity)
     return {"scope": _ref(ctx, index), "amenity": session.describe_condition(condition), "sales_scope": sales_scope,
             "per": per} | serialize.amenity(check)
+
+
+# --- Editing (Full access only) --------------------------------------------------------------
+# Always listed, because without streaming the server can't tell a client the list changed;
+# at Read-only each call is refused (see ``_check_may_edit``). Every edit is one journaled
+# action carrying its origin, so it is undoable, replays on open, and is labelled in the
+# Undo menu with who made it.
+
+MAX_RATIONALE = 500
+RATIONALE = described(STR, "Why, in a sentence or two. Shown to the user when the edit lands and kept with it "
+                           f"in the session's history (at most {MAX_RATIONALE} characters)")
+
+
+def _origin(ctx: Context, arguments: dict) -> dict:
+    rationale = arguments.get("rationale")
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ToolError("Nothing was changed: rationale is required. Say why, in a sentence or two.")
+    return {"actor": "model", "client": ctx.client, "rationale": " ".join(rationale.split())[:MAX_RATIONALE]}
+
+
+def _refuse_if_user_is_editing(ctx: Context, neighborhoods: list[int]) -> None:
+    if ctx.unapplied is not None and ctx.unapplied in neighborhoods:
+        name = ctx.session.neighborhoods.neighborhoods[ctx.unapplied].name
+        raise ToolError(f"Nothing was changed: the user is editing the land table of {name} (neighborhood "
+                        f"{ctx.unapplied}) and has not applied their changes. Try again when they have, or tell "
+                        "them what you would change.")
+
+
+@tool("set_land_table",
+      "Apply a land table to a neighborhood (or remove it, with table null), as one undoable action. Needs Full "
+      "access. Check the candidate with preview_land_table first; an invalid table is refused with the reasons. "
+      "It replaces the whole table, so send every adjustment you want kept. Only this neighborhood changes: its "
+      "sub-neighborhoods keep their own tables (see apply_land_table_to_children). The user sees the edit on "
+      "the map at once, with your rationale, and can undo it.",
+      arguments={"neighborhood": HOOD, "table": N_TABLE_SCHEMA, "rationale": RATIONALE},
+      required=["neighborhood", "table", "rationale"], read_only=False,
+      result={
+          "scope": HOOD_REF,
+          "changed": described(BOOL, "false when the neighborhood already had exactly this table (nothing recorded)"),
+          "land_table": described(N_OBJ, "The table now applied, each adjustment with its description and matches"),
+          "land_values": VALUE_SUMMARY,
+          "metrics": described(METRICS, "The neighborhood's metrics now"),
+          "undo": described(N_STR, "What Undo would now undo"),
+      })
+def set_land_table(ctx: Context, arguments: dict) -> dict:
+    session, model = ctx.session, ctx.session.neighborhoods
+    index = _neighborhood(ctx, arguments["neighborhood"])
+    origin = _origin(ctx, arguments)
+    table = validate.land_table(session.dataset, arguments["table"])
+    _refuse_if_user_is_editing(ctx, [index])
+    changed = ctx.writer.apply_land_table(index, table, origin)
+    parcels = np.flatnonzero(model.assignment == index)
+    unit = table.unit if table else None
+    return {
+        "scope": _ref(ctx, index), "changed": bool(changed),
+        "land_table": serialize.land_table(session, table, parcels),
+        "land_values": serialize.value_summary(session.land_values[parcels]),
+        "metrics": serialize.metrics(compute(session, model.assignment == index, unit), unit),
+        "undo": session.undo_label(),
+    }
+
+
+@tool("apply_land_table_to_children",
+      "Copy a neighborhood's applied land table to each of its direct child neighborhoods, replacing theirs, as "
+      "one undoable action (the app's \"Apply this land table to all child neighborhoods\"). Needs Full access. "
+      "This overwrites every child's own table and adjustments: use it only when the user asked for the "
+      "children to match the parent.",
+      arguments={"neighborhood": HOOD, "rationale": RATIONALE}, required=["neighborhood", "rationale"],
+      read_only=False,
+      result={"scope": HOOD_REF, "children": described(INT, "Direct child neighborhoods"),
+              "changed": described(arr(HOOD_REF), "The children whose table changed (the rest already had it)"),
+              "undo": N_STR})
+def apply_land_table_to_children(ctx: Context, arguments: dict) -> dict:
+    session, model = ctx.session, ctx.session.neighborhoods
+    index = _neighborhood(ctx, arguments["neighborhood"])
+    origin = _origin(ctx, arguments)
+    children = model.children(index)
+    if not children:
+        raise ToolError(f"Nothing was changed: neighborhood {index} has no child neighborhoods.")
+    table = model.neighborhoods[index].table
+    differing = [c for c in children if model.neighborhoods[c].table != table]
+    _refuse_if_user_is_editing(ctx, [index, *differing])  # their draft of the parent would be what they expect copied
+    ctx.writer.apply_table_to_children(index, origin)
+    return {"scope": _ref(ctx, index), "children": len(children), "changed": [_ref(ctx, c) for c in differing],
+            "undo": session.undo_label()}
+
+
+@tool("undo_own_action",
+      "Undo the latest action, but only if you (a connected model) made it: use it to take back your last edit. "
+      "Needs Full access. It never undoes the user's work: if the user has done anything since your edit, it is "
+      "refused, and the way to put things back is a new set_land_table. Call it again to step back through "
+      "consecutive edits of yours.",
+      read_only=False,
+      result={"undone": described(STR, "The action that was undone"),
+              "rationale": described(N_STR, "The rationale it was made with"),
+              "neighborhoods": described(arr(HOOD_REF), "Whose land tables were put back"),
+              "undo": described(N_STR, "What Undo would now undo")})
+def undo_own_action(ctx: Context, arguments: dict) -> dict:
+    session = ctx.session
+    action = session.last_action()
+    if action is None:
+        raise ToolError("Nothing was changed: there is nothing to undo.")
+    if (action.origin or {}).get("actor") != "model":
+        raise ToolError(f"Nothing was changed: the latest action ({action.label}) is the user's, not yours, and "
+                        "this never undoes the user's work. To put a land table back, use set_land_table.")
+    if isinstance(action, SetLandTable):
+        touched = [action.neighborhood]
+    elif isinstance(action, ApplyTableToChildren):
+        touched = list(action.children)
+    else:  # a model can only have made land table edits; anything else is left to the user
+        raise ToolError(f"Nothing was changed: {action.label} can only be undone by the user.")
+    _refuse_if_user_is_editing(ctx, touched)
+    origin = {"actor": "model", "client": ctx.client}
+    ctx.writer.undo_table_edit(origin)
+    return {"undone": action.described(), "rationale": action.origin.get("rationale"),
+            "neighborhoods": [_ref(ctx, n) for n in touched], "undo": session.undo_label()}
 
 
 def spec(name: str) -> ToolSpec:

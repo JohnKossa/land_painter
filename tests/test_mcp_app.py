@@ -154,9 +154,9 @@ def test_a_client_reads_the_live_session(qapp, state, window, session):
     assert state.running and state.url.startswith("http://127.0.0.1:")
 
     listed = in_thread(qapp, lambda: rpc(state, "tools/list"))["result"]["tools"]
-    assert len(listed) == 18 and all(t["annotations"]["readOnlyHint"] for t in listed)
+    assert len(listed) == 21 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 18
     hello = in_thread(qapp, lambda: rpc(state, "initialize", {"protocolVersion": "2025-06-18"}))["result"]
-    assert hello["serverInfo"]["name"] == "land-painter" and "read-only" in hello["instructions"]
+    assert hello["serverInfo"]["name"] == "land-painter" and "read_only" in hello["instructions"]
 
     window._select(A)
     result = call_tool(qapp, state, "get_session")
@@ -220,7 +220,12 @@ def test_official_sdk_client_conformance(qapp, state, window):
         "query_sales": {"limit": 2}, "get_parcel": {"key": "P0"},
         "preview_land_table": {"neighborhood": B, "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 9}}},
         "check_adjustment_against_market": {"neighborhood": A, "adjustment": 0},
+        "set_land_table": {"neighborhood": B, "rationale": "Conformance",
+                           "table": {"unit": "Lot", "rate": {"type": "flat", "rate": 9}}},
+        "apply_land_table_to_children": {"neighborhood": 0, "rationale": "Conformance"},
+        "undo_own_action": {},
     }
+    state.set_access("full")
 
     async def client():
         http = create_mcp_http_client(headers={"Authorization": f"Bearer {state.settings.token}"})
@@ -233,7 +238,7 @@ def test_official_sdk_client_conformance(qapp, state, window):
             return hello, names, results, refused
 
     hello, names, results, refused = in_thread(qapp, lambda: asyncio.run(client()))
-    assert hello.server_info.name == "land-painter" and len(names) == 18
+    assert hello.server_info.name == "land-painter" and len(names) == 21
     for name, result in results.items():
         assert not result.is_error and "revision" in result.structured_content, name
     assert refused.is_error and "no neighborhood 99" in refused.content[0].text
@@ -252,10 +257,11 @@ def test_revision_keeps_rising_when_the_session_is_replaced(qapp, state, window,
     assert replacement.revision < session.revision
     new_window = app.MainWindow(replacement)
     app._windows.append(new_window)  # the newest window is the current one
-    second = state.context()
-    assert second.session is replacement and second.revision > first
+    context = state.context()
+    second = context.revision
+    assert context.session is replacement and second > first + 1  # past an edit the last call may have made
     replacement.set_land_table(B, LandTable("Lot", FlatRate(2.0)))
-    assert state.context().revision == second.revision + 1
+    assert state.context().revision == second + 1
 
 
 def test_no_session_is_reported_not_crashed(qapp, state, monkeypatch):
@@ -306,9 +312,11 @@ def test_the_menu_is_there_and_starts_nothing(qapp, window):
 
     menu = submenu(window)
     assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
-        "&Allow connections", "Access: Read-only", "&Connection details…", "Ac&tivity…"]
+        "&Allow connections", "A&ccess: Read-only", "&Connection details…", "Ac&tivity…"]
     allow, access, details, _ = [a for a in menu.actions() if not a.isSeparator()]
-    assert allow.isCheckable() and not allow.isChecked() and not access.isEnabled() and not details.isEnabled()
+    assert allow.isCheckable() and not allow.isChecked() and not details.isEnabled()
+    assert [a.text() for a in access.menu().actions()] == [
+        "&Read-only: the model can read and preview", "&Full: the model can also apply land tables"]
     assert not ui.connections().running  # opening a window never starts the server
 
 
@@ -336,7 +344,7 @@ def test_allowing_connections_shows_the_notice_once(qapp, state, window, monkeyp
     menu.aboutToShow.emit()
     assert details.isEnabled()
     indicator = window.statusBar().findChildren(ui._Indicator)[-1]
-    assert "AI connections on · Read-only · port" in indicator.text()
+    assert "AI connections on · Read-only access · port" in indicator.text()
 
     allow.trigger()  # off again
     assert not state.running and indicator.text() == ""
@@ -464,3 +472,167 @@ def test_land_panel_draft_preview_still_works(qapp, window, session):
     expected = preview(session, A, panel.draft).metrics.ratio
     assert f"{expected.median:,.3f}" in panel.draft_summary.text()
     assert np.isfinite(expected.median)
+
+
+# --- Full access ---------------------------------------------------------------------------------
+
+
+def full_access(state):
+    from land_painter.mcp.tools import FULL
+
+    state.settings.port = 0
+    state.start()
+    state.set_access(FULL)
+
+
+def test_access_is_read_only_for_every_fresh_session(qapp, state, window, session, tmp_path):
+    from PySide6.QtWidgets import QMenu
+
+    from land_painter import app
+    from land_painter.mcp import ui
+    from land_painter.mcp.tools import FULL, READ_ONLY
+
+    menu = ui.install(window, QMenu(window), state)
+    access = next(a.menu() for a in menu.actions() if a.menu() is not None)
+    read_only, full = access.actions()
+    menu.aboutToShow.emit()
+    assert access.title() == "A&ccess: Read-only" and read_only.isChecked() and not full.isChecked()
+
+    full.trigger()  # two clicks: the submenu, then Full
+    assert state.access == FULL and "can now apply land tables" in window.statusBar().currentMessage()
+    menu.aboutToShow.emit()
+    assert access.title() == "A&ccess: Full" and full.isChecked() and not read_only.isChecked()
+    assert state.context().access == FULL
+    state.settings.port = 0
+    state.start()
+    indicator = window.statusBar().findChildren(ui._Indicator)[-1]
+    assert "Full access" in indicator.text() and "font-weight: bold" in indicator.styleSheet()
+    read_only.trigger()
+    assert state.access == READ_ONLY and "cannot change it" in window.statusBar().currentMessage()
+    assert "Read-only access" in indicator.text() and indicator.styleSheet() == ""
+
+    # A session created or opened (a new window) starts at Read-only, whatever the last one was.
+    state.set_access(FULL)
+    other = tmp_path / "other"
+    other.mkdir()
+    new_window = app.MainWindow(rich_session(other))
+    ui.install(new_window, QMenu(new_window), state)
+    assert state.access == READ_ONLY
+    # Nothing about the level is saved.
+    state.set_access(FULL)
+    assert "access" not in state.path.read_text().lower()
+    assert ui.Connections(state.path).access == READ_ONLY
+
+
+def test_a_model_edit_lands_in_the_window(qapp, state, window, session):
+    full_access(state)
+    in_thread(qapp, lambda: rpc(state, "initialize", {
+        "protocolVersion": "2025-06-18", "clientInfo": {"name": "test-client", "title": "Test Model"}}))
+    window._select(A)
+    banner = window.banner.text()
+    table = {"unit": "Area", "rate": {"type": "flat", "rate": 4.0}, "adjustments": []}
+    result = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table,
+                       rationale="Rates here are half the market's")
+    assert result["isError"] is False and result["structuredContent"]["changed"] is True
+    assert result["structuredContent"]["undo"] == "Edit Land Table (Test Model)"
+
+    # The same path as the user's edit: journaled, on screen at once, and theirs to undo.
+    assert session.neighborhoods.neighborhoods[A].table == LandTable("Area", FlatRate(4.0))
+    assert window.land_panel.draft == LandTable("Area", FlatRate(4.0)) and not window.land_panel.dirty
+    assert window.banner.text() != banner
+    assert window.undo_action.text() == "Undo Edit Land Table (Test Model)" and window.undo_action.isEnabled()
+    message = window.statusBar().currentMessage()
+    assert message.startswith("Test Model changed the land table of A: Rates here are half the market's")
+    assert "Ctrl+Z" in message
+    assert state.activity[-1].tool == "set_land_table" and state.activity[-1].error is None
+
+    window.undo()  # the user's Ctrl+Z
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session)
+    assert window.redo_action.text() == "Redo Edit Land Table (Test Model)"
+    window.redo()
+
+    # The model takes back its own edit; the window follows.
+    undone = call_tool(qapp, state, "undo_own_action")["structuredContent"]
+    assert undone["undone"] == "Edit Land Table (Test Model)"
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session)
+    assert window.land_panel.draft == lake_table(session)
+    assert window.statusBar().currentMessage() == "Test Model undid its own Edit Land Table"
+    refused = call_tool(qapp, state, "undo_own_action")
+    assert refused["isError"] and "is the user's" in refused["content"][0]["text"]
+
+    children = call_tool(qapp, state, "apply_land_table_to_children", neighborhood=0, rationale="Clear them")
+    assert [c["id"] for c in children["structuredContent"]["changed"]] == [A]  # B had no table already
+    assert session.neighborhoods.neighborhoods[A].table is None and window.land_panel.draft is None
+    assert "applied Everything's land table to 1 child neighborhoods" in window.statusBar().currentMessage()
+
+
+def test_read_only_refuses_edits_over_the_wire(qapp, state, window, session):
+    state.settings.port = 0
+    state.start()
+    before = (session.revision, session.neighborhoods.neighborhoods[A].table)
+    refused = call_tool(qapp, state, "set_land_table", neighborhood=A, table=None, rationale="Because")
+    assert refused["isError"] is True and "your access is read-only" in refused["content"][0]["text"]
+    assert (session.revision, session.neighborhoods.neighborhoods[A].table) == before
+    assert state.activity[-1].error and state.activity[-1].tool == "set_land_table"
+
+
+def test_edits_wait_for_the_user(qapp, state, window, session):
+    from PySide6.QtWidgets import QDialog
+
+    full_access(state)
+    table = {"unit": "Area", "rate": {"type": "flat", "rate": 5.0}}
+    applied = session.neighborhoods.neighborhoods[A].table
+
+    # The user's unapplied draft on the same neighborhood: refused, and the draft is untouched.
+    window._select(A)
+    draft = lake_table(session, 9.0)
+    window.land_panel.draft = draft
+    refused = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table, rationale="Raise the rate")
+    assert refused["isError"] and "the user is editing the land table of A" in refused["content"][0]["text"]
+    assert session.neighborhoods.neighborhoods[A].table == applied and window.land_panel.draft == draft
+
+    # An edit elsewhere goes through and still leaves the user's draft alone.
+    elsewhere = call_tool(qapp, state, "set_land_table", neighborhood=B,
+                          table={"unit": "Lot", "rate": {"type": "flat", "rate": 20000.0}}, rationale="B had none")
+    assert elsewhere["isError"] is False and elsewhere["structuredContent"]["changed"]
+    assert window.land_panel.draft == draft and window.land_panel.dirty and window.land_panel.neighborhood == A
+    assert session.neighborhoods.neighborhoods[B].table == LandTable("Lot", FlatRate(20000.0))
+    window.land_panel._revert()
+
+    # A modal dialog is open: edits are refused (and can be retried), reads still answer.
+    dialog = QDialog(window)
+    dialog.setWindowTitle("Adjustment")
+    dialog.setModal(True)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        refused = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table, rationale="Raise the rate")
+        assert refused["isError"]
+        assert "the user has a dialog open in Land Painter (Adjustment)" in refused["content"][0]["text"]
+        assert "Try again" in refused["content"][0]["text"]
+        assert call_tool(qapp, state, "get_metrics", neighborhood=A)["isError"] is False
+    finally:
+        dialog.close()
+        qapp.processEvents()
+    assert session.neighborhoods.neighborhoods[A].table == applied
+    accepted = call_tool(qapp, state, "set_land_table", neighborhood=A, table=table, rationale="Raise the rate")
+    assert accepted["isError"] is False
+
+    # A stale expected_revision is refused; the current one is accepted.
+    revision = accepted["structuredContent"]["revision"]
+    window._apply_land_table(B, None)  # the user changes something
+    stale = call_tool(qapp, state, "set_land_table", neighborhood=A, table=None, rationale="Clear",
+                      expected_revision=revision)
+    assert stale["isError"] and f"changed since revision {revision}" in stale["content"][0]["text"]
+    fresh = call_tool(qapp, state, "set_land_table", neighborhood=A, table=None, rationale="Clear",
+                      expected_revision=revision + 1)
+    assert fresh["isError"] is False and fresh["structuredContent"]["revision"] == revision + 2
+
+
+def test_unnamed_clients_are_attributed_generically(qapp, state, window, session):
+    full_access(state)
+    assert state.client_name() == "AI model"
+    call_tool(qapp, state, "set_land_table", neighborhood=A, table=None, rationale="Clear")
+    assert window.undo_action.text() == "Undo Edit Land Table (AI model)"
+    in_thread(qapp, lambda: rpc(state, "initialize", {"clientInfo": {"name": "  claude-code  "}}))
+    assert state.client_name() == "claude-code"

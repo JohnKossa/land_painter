@@ -44,6 +44,7 @@ from .sales import sales_fingerprint
 
 SCHEMA_VERSION = 2
 SESSION_SUFFIX = ".lpsession"
+ORIGIN_KEY = "origin"  # in an action's stored params: who made it, when not the user (see Action.origin)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -108,6 +109,9 @@ class Journal:
 
     def append(self, action: Action) -> None:
         params, data = action.to_record()
+        if action.origin is not None:
+            # Beside the action's own params, which builds that predate it simply don't read.
+            params = params | {ORIGIN_KEY: action.origin}
         seq = self.cursor + 1
         with self.conn:
             self.conn.execute("DELETE FROM actions WHERE seq >= ?", (seq,))
@@ -121,7 +125,10 @@ class Journal:
         kind, params, data = self.conn.execute(
             "SELECT kind, params, data FROM actions WHERE seq = ?", (seq,)
         ).fetchone()
-        return decode(kind, json.loads(params), data)
+        params = json.loads(params)
+        action = decode(kind, params, data)
+        action.origin = params.get(ORIGIN_KEY)
+        return action
 
     def save_as(self, path: Path) -> None:
         if path.exists():
@@ -245,8 +252,9 @@ class Session:
 
         def walk(value) -> None:
             if isinstance(value, dict):
-                for v in value.values():
-                    walk(v)
+                for key, v in value.items():
+                    if key != ORIGIN_KEY:  # free text (a model's rationale), not field keys
+                        walk(v)
             elif isinstance(value, list):
                 for v in value:
                     walk(v)
@@ -266,7 +274,9 @@ class Session:
 
     # --- Undo / redo ----------------------------------------------------------
 
-    def do(self, action: Action) -> None:
+    def do(self, action: Action, origin: dict | None = None) -> None:
+        """Apply and journal ``action``. ``origin`` records who made it when it wasn't the user."""
+        action.origin = origin
         action.apply(self)  # apply first: a failed action is never journaled
         self.journal.append(action)
         self.revision += 1
@@ -297,13 +307,18 @@ class Session:
             self.recompute_values()
         return action
 
-    def undo_label(self) -> str | None:
+    def last_action(self) -> Action | None:
+        """The action Undo would undo."""
         cursor = self.journal.cursor
-        return self.journal.action(cursor).label if cursor > 0 else None
+        return self.journal.action(cursor) if cursor > 0 else None
+
+    def undo_label(self) -> str | None:
+        action = self.last_action()
+        return action.described() if action is not None else None
 
     def redo_label(self) -> str | None:
         cursor = self.journal.cursor
-        return self.journal.action(cursor + 1).label if cursor < self.journal.length else None
+        return self.journal.action(cursor + 1).described() if cursor < self.journal.length else None
 
     # --- Operations -------------------------------------------------------------
 
@@ -394,21 +409,21 @@ class Session:
                 values[parcels] = evaluate(table, units, self.dataset.characteristic, parcels)
         self.land_values[:] = values
 
-    def set_land_table(self, neighborhood: int, table: LandTable | None) -> bool:
+    def set_land_table(self, neighborhood: int, table: LandTable | None, origin: dict | None = None) -> bool:
         previous = self.neighborhoods.neighborhoods[neighborhood].table
         if table == previous:
             return False
-        self.do(SetLandTable(neighborhood, table, previous))
+        self.do(SetLandTable(neighborhood, table, previous), origin)
         return True
 
-    def apply_table_to_children(self, neighborhood: int) -> int:
+    def apply_table_to_children(self, neighborhood: int, origin: dict | None = None) -> int:
         """Copy a neighborhood's land table to its direct children; returns how many changed."""
         model = self.neighborhoods
         table = model.neighborhoods[neighborhood].table
         children = [c for c in model.children(neighborhood) if model.neighborhoods[c].table != table]
         if not children:
             return 0
-        self.do(ApplyTableToChildren(children, table, [model.neighborhoods[c].table for c in children]))
+        self.do(ApplyTableToChildren(children, table, [model.neighborhoods[c].table for c in children]), origin)
         return len(children)
 
     # --- Neighborhood management ---------------------------------------------------------

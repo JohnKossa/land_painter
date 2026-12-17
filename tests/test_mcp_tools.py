@@ -36,7 +36,7 @@ def session(tmp_path):
 
 
 def run(session, name, **arguments):
-    return tools.call(tools.spec(name), Context(session, revision=session.revision), arguments)
+    return tools.call(tools.spec(name), Context(session), arguments)
 
 
 def lake_json(session, rate=2.0, amount=1.2):
@@ -106,7 +106,7 @@ def test_every_tool_result_fits_its_schema_and_changes_nothing(tmp_path, rich):
     session = rich_session(tmp_path) if rich else parcel_only_session(tmp_path)
     calls = representative_calls(session, rich)
     if rich:
-        assert {name for name, _ in calls} == {spec.name for spec in tools.SPECS}  # none forgotten
+        assert {name for name, _ in calls} == {spec.name for spec in tools.SPECS if spec.read_only}  # all of them
     before = (session.revision, session.journal.length, session.land_values.copy())
     for name, arguments in calls:
         spec = tools.spec(name)
@@ -119,12 +119,11 @@ def test_every_tool_result_fits_its_schema_and_changes_nothing(tmp_path, rich):
         assert result["revision"] == session.revision
     assert (session.revision, session.journal.length) == before[:2]
     np.testing.assert_array_equal(session.land_values, before[2])
-    assert all(spec.read_only for spec in tools.SPECS)
 
 
 def test_tool_names_and_descriptions_are_unique_and_present():
     names = [spec.name for spec in tools.SPECS]
-    assert len(names) == len(set(names)) == 18
+    assert len(names) == len(set(names)) == 21
     assert all(len(spec.description) > 40 for spec in tools.SPECS)
     listed = tools.mcp_tools(lambda: None)
     assert [t.name for t in listed] == names and all(t.output_schema for t in listed)
@@ -172,7 +171,7 @@ def test_deleted_neighborhoods_are_not_addressable(session):
 
 def test_get_session(session):
     result = tools.call(tools.spec("get_session"), Context(session, 7, selected=A, unapplied=A), {})
-    assert result["revision"] == 7 and result["access"] == "read_only"
+    assert result["revision"] == 7 + session.revision and result["access"] == "read_only"
     assert (result["parcels"], result["sales"], result["vacant_sales"], result["neighborhoods"]) == (120, 120, 60, 3)
     assert result["units"] == ["Lot", "Area"]
     assert result["mapped"] == {"sales": True, "sale_dates": True, "depreciated_cost": True,
@@ -650,3 +649,214 @@ def test_revision_counts_changes_undo_and_redo(session):
     session.redo()
     session.set_sale_flags(np.array([0]), DISQUALIFIED)
     assert session.revision == 5
+
+
+# --- Editing (Full access) ---------------------------------------------------------------------
+
+EDITING = ["set_land_table", "apply_land_table_to_children", "undo_own_action"]
+WHY = "The lake premium in the sales is nearer 30% than 20%"
+
+
+def edit(session, name, **arguments):
+    """A call with Full access."""
+    context = arguments.pop("context", None) or Context(session, access=tools.FULL, client="Test Model")
+    return tools.call(tools.spec(name), context, arguments)
+
+
+def snapshot(session):
+    return session.revision, session.journal.length, session.land_values.copy(), session.undo_label()
+
+
+def assert_unchanged(session, before):
+    assert (session.revision, session.journal.length, session.undo_label()) == (before[0], before[1], before[3])
+    np.testing.assert_array_equal(session.land_values, before[2])
+
+
+def test_editing_tools_are_listed_and_marked(session):
+    assert [s.name for s in tools.SPECS if not s.read_only] == EDITING
+    listed = {t.name: t.listing() for t in tools.mcp_tools(lambda: None)}
+    for name in EDITING:
+        assert listed[name]["annotations"]["readOnlyHint"] is False
+        assert "expected_revision" in listed[name]["inputSchema"]["properties"]
+    assert "expected_revision" not in listed["get_session"]["inputSchema"]["properties"]
+
+
+def test_editing_is_refused_at_read_only(session):
+    before = snapshot(session)
+    calls = {"set_land_table": {"neighborhood": A, "table": lake_json(session, 9.0), "rationale": WHY},
+             "apply_land_table_to_children": {"neighborhood": 0, "rationale": WHY}, "undo_own_action": {}}
+    for name, arguments in calls.items():
+        with pytest.raises(ToolError, match="your access is read-only") as refusal:
+            run(session, name, **arguments)
+        assert "Nothing was changed" in str(refusal.value) and "Tools → AI Model Connections" in str(refusal.value)
+    assert_unchanged(session, before)
+    assert run(session, "get_session")["access"] == "read_only"
+    assert edit(session, "get_session")["access"] == "full"
+
+
+def test_set_land_table(session):
+    jsonschema = pytest.importorskip("jsonschema")
+    start = session.revision
+    result = edit(session, "set_land_table", neighborhood=A, table=lake_json(session, 2.0, 1.3),
+                  rationale=f"  {WHY}\n", expected_revision=start)
+    jsonschema.validate(result, tools.spec("set_land_table").output_schema)
+    assert result["changed"] is True and result["revision"] == start + 1 == session.revision
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 2.0, 1.3)
+    assert result["land_table"]["adjustments"][0]["amount"] == 1.3
+    expected = compute(session, session.neighborhoods.assignment == A, "Area")  # the metrics after the edit
+    assert result["metrics"] == serialize.jsonable(serialize.metrics(expected, "Area"))
+    assert result["land_values"]["median"] == pytest.approx(
+        np.median(session.land_values[session.neighborhoods.assignment == A]))
+
+    # One journaled action, attributed, and undoable like any other.
+    assert result["undo"] == session.undo_label() == "Edit Land Table (Test Model)"
+    assert session.last_action().origin == {"actor": "model", "client": "Test Model", "rationale": WHY}
+    assert session.journal.length == start + 1
+    session.undo()  # the user's own Ctrl+Z
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session)
+    assert session.redo_label() == "Edit Land Table (Test Model)"
+
+    # The same table again records nothing; null removes the table.
+    same = edit(session, "set_land_table", neighborhood=A, table=lake_json(session), rationale=WHY)
+    assert same["changed"] is False and session.redo_label() is not None and same["revision"] == session.revision
+    removed = edit(session, "set_land_table", neighborhood=A, table=None, rationale="Start over")
+    assert removed["changed"] and removed["land_table"] is None and removed["land_values"]["valued"] == 0
+    assert removed["metrics"]["has_land_table"] is False
+    assert session.neighborhoods.neighborhoods[A].table is None
+
+
+def test_set_land_table_refusals_change_nothing(session):
+    before = snapshot(session)
+    good = lake_json(session, 3.0)
+    with pytest.raises(ToolError, match="unit 'Acres' is not one of"):
+        edit(session, "set_land_table", neighborhood=A, table={"unit": "Acres", "rate": {"rate": 1}}, rationale=WHY)
+    for rationale in ("", "   ", None, 5):
+        with pytest.raises(ToolError, match="rationale is required"):
+            edit(session, "set_land_table", neighborhood=A, table=good, rationale=rationale)
+    with pytest.raises(ToolError, match="needs rationale"):
+        edit(session, "set_land_table", neighborhood=A, table=good)
+    with pytest.raises(ToolError, match="no neighborhood 42"):
+        edit(session, "set_land_table", neighborhood=42, table=good, rationale=WHY)
+    with pytest.raises(ToolError, match=f"changed since revision {before[0] - 1} .it is now {before[0]}."):
+        edit(session, "set_land_table", neighborhood=A, table=good, rationale=WHY, expected_revision=before[0] - 1)
+    busy = Context(session, access=tools.FULL, busy="the user has a dialog open in Land Painter (Adjustment)")
+    with pytest.raises(ToolError, match="Nothing was changed: the user has a dialog open .* Try again"):
+        edit(session, "set_land_table", neighborhood=A, table=good, rationale=WHY, context=busy)
+    editing = Context(session, access=tools.FULL, unapplied=A)
+    with pytest.raises(ToolError, match="the user is editing the land table of A .neighborhood 1."):
+        edit(session, "set_land_table", neighborhood=A, table=good, rationale=WHY, context=editing)
+    assert_unchanged(session, before)
+    # The user's unapplied edits elsewhere don't block an edit here.
+    other = Context(session, access=tools.FULL, unapplied=A)
+    assert edit(session, "set_land_table", neighborhood=B, table={"unit": "Lot", "rate": {"rate": 5}},
+                rationale=WHY, context=other)["changed"] is True
+    assert len(session.last_action().origin["rationale"]) <= 500
+    long = edit(session, "set_land_table", neighborhood=B, table=None, rationale="x" * 900)
+    assert long["changed"] and len(session.last_action().origin["rationale"]) == 500
+
+
+def test_apply_land_table_to_children(session):
+    jsonschema = pytest.importorskip("jsonschema")
+    child = session.create_neighborhood(A, np.arange(0, 10))  # starts with a copy of A's table
+    grandchild = session.create_neighborhood(child, np.arange(0, 4))
+    session.set_land_table(child, LandTable("Lot", FlatRate(1.0)))
+    session.set_land_table(ROOT, LandTable("Lot", FlatRate(7.0)))
+    start = session.revision
+    result = edit(session, "apply_land_table_to_children", neighborhood=ROOT, rationale=WHY)
+    jsonschema.validate(result, tools.spec("apply_land_table_to_children").output_schema)
+    assert result["children"] == 2 and [c["id"] for c in result["changed"]] == [A, B]
+    tables = [n.table for n in session.neighborhoods.neighborhoods]
+    assert tables[A] == tables[B] == LandTable("Lot", FlatRate(7.0))
+    assert tables[child] == LandTable("Lot", FlatRate(1.0)) and tables[grandchild] == lake_table(session)  # direct only
+    assert session.revision == start + 1 == result["revision"]
+    assert result["undo"] == "Apply Land Table to Children (Test Model)"
+    assert session.last_action().origin["rationale"] == WHY
+
+    again = edit(session, "apply_land_table_to_children", neighborhood=ROOT, rationale=WHY)
+    assert again["changed"] == [] and session.revision == start + 1  # all alike already: nothing recorded
+    with pytest.raises(ToolError, match="no child neighborhoods"):
+        edit(session, "apply_land_table_to_children", neighborhood=B, rationale=WHY)
+    # Refused while the user has unapplied edits on the parent or on a child that would change.
+    session.set_land_table(B, None)
+    before = snapshot(session)
+    for editing in (ROOT, B):
+        context = Context(session, access=tools.FULL, unapplied=editing)
+        with pytest.raises(ToolError, match="the user is editing"):
+            edit(session, "apply_land_table_to_children", neighborhood=ROOT, rationale=WHY, context=context)
+    assert_unchanged(session, before)
+    unaffected = Context(session, access=tools.FULL, unapplied=A)  # A already matches: it would not change
+    assert [c["id"] for c in edit(session, "apply_land_table_to_children", neighborhood=ROOT, rationale=WHY,
+                                  context=unaffected)["changed"]] == [B]
+
+
+def test_undo_own_action(session):
+    jsonschema = pytest.importorskip("jsonschema")
+    original = lake_table(session)
+    with pytest.raises(ToolError, match="is the user's, not yours"):  # the fixture's own edit
+        edit(session, "undo_own_action")
+    edit(session, "set_land_table", neighborhood=A, table=lake_json(session, 3.0), rationale="first")
+    edit(session, "set_land_table", neighborhood=A, table=lake_json(session, 4.0), rationale="second")
+    start = session.revision
+    result = edit(session, "undo_own_action", expected_revision=start)
+    jsonschema.validate(result, tools.spec("undo_own_action").output_schema)
+    assert result["undone"] == "Edit Land Table (Test Model)" and result["rationale"] == "second"
+    assert result["neighborhoods"] == [{"id": A, "name": "A"}] and result["revision"] == start + 1
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 3.0)
+    assert result["undo"] == "Edit Land Table (Test Model)"
+    assert edit(session, "undo_own_action")["rationale"] == "first"  # steps back through its own edits
+    assert session.neighborhoods.neighborhoods[A].table == original
+    before = snapshot(session)
+    with pytest.raises(ToolError, match="never undoes the user's work"):
+        edit(session, "undo_own_action")
+    assert_unchanged(session, before)
+
+    # Anything the user does after the model's edit puts it out of reach.
+    edit(session, "set_land_table", neighborhood=A, table=lake_json(session, 5.0), rationale="third")
+    session.set_sale_flags(np.array([0]), DISQUALIFIED)
+    with pytest.raises(ToolError, match="Flag Sales. is the user's"):
+        edit(session, "undo_own_action")
+    session.undo()
+    # ...as do the user's unapplied edits on a neighborhood it would put back.
+    with pytest.raises(ToolError, match="the user is editing"):
+        edit(session, "undo_own_action", context=Context(session, access=tools.FULL, unapplied=A))
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 5.0)
+
+    edit(session, "apply_land_table_to_children", neighborhood=ROOT, rationale="match the root")
+    undone = edit(session, "undo_own_action")
+    assert undone["undone"] == "Apply Land Table to Children (Test Model)"
+    assert [n["id"] for n in undone["neighborhoods"]] == [A]  # B had no table, like the root, so only A changed
+    assert session.neighborhoods.neighborhoods[A].table == lake_table(session, 5.0)
+
+
+def test_nothing_to_undo(tmp_path):
+    session = parcel_only_session(tmp_path)
+    with pytest.raises(ToolError, match="nothing to undo"):
+        edit(session, "undo_own_action")
+
+
+def test_attribution_survives_save_and_reopen(session, tmp_path):
+    from land_painter.session import Session
+
+    note = f"See {view_key(session)}: nothing::here is a field"  # free text that looks like field keys
+    edit(session, "set_land_table", neighborhood=A, table=lake_json(session, 3.0), rationale=note)
+    session.set_land_table(B, LandTable("Lot", FlatRate(4.0)))  # the user's, after it
+    path = tmp_path / "saved.lpsession"
+    session.save_as(path)
+    assert session.referenced_fields() == {view_key(session)}  # the rationale's text is not read as fields
+    session.journal.conn.close()
+
+    reopened = Session.open(path)
+    assert reopened.neighborhoods.neighborhoods[A].table == lake_table(session, 3.0)
+    assert reopened.undo_label() == "Edit Land Table"
+    reopened.undo()
+    assert reopened.undo_label() == "Edit Land Table (Test Model)"
+    assert reopened.last_action().origin == {"actor": "model", "client": "Test Model", "rationale": note}
+    # A model can still take back its edit in a later run, while it is the latest action.
+    assert edit(reopened, "undo_own_action")["rationale"] == note
+    reopened.journal.conn.close()
+
+
+def test_the_user_s_actions_carry_no_origin(session):
+    assert session.last_action().origin is None and session.last_action().described() == "Edit Land Table"
+    params = session.journal.conn.execute("SELECT params FROM actions ORDER BY seq DESC").fetchone()[0]
+    assert "origin" not in json.loads(params)

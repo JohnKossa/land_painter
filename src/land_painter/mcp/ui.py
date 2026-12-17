@@ -24,7 +24,7 @@ from importlib import metadata
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -43,15 +43,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..ui.colors import AMBER
 from .bridge import Bridge
 from .server import McpServer, ToolError
-from .tools import INSTRUCTIONS, READ_ONLY, Context, mcp_tools
+from .tools import FULL, INSTRUCTIONS, READ_ONLY, Context, mcp_tools
 
 DEFAULT_PORT = 47800
 PORT_ATTEMPTS = 20  # ports tried, counting up from the configured one, when it is taken
 ACTIVITY_KEPT = 1000
 SERVER_NAME = "land-painter"
-ACCESS_LABELS = {READ_ONLY: "Read-only"}
+ACCESS_LABELS = {READ_ONLY: "Read-only", FULL: "Full"}
+ACCESS_MENU = {READ_ONLY: "&Read-only: the model can read and preview",
+               FULL: "&Full: the model can also apply land tables"}
 
 NOTICE = (
     "<p><b>Use at your own risk.</b></p>"
@@ -62,7 +65,9 @@ NOTICE = (
     "model reads is sent to that model: nowhere beyond the office with an in-house model, to its provider with a "
     "cloud one. That includes parcel and sales data and the full paths of your input files. An in-house model is "
     "recommended. The choice, and what follows from it, is yours.</p>"
-    "<p>Access is <b>read-only</b>: a model can read and run what-if previews, and cannot change the session. "
+    "<p>Access starts <b>read-only</b>: a model can read and run what-if previews, and cannot change the "
+    "session. You can let it apply land tables by setting Access to Full in this menu; that lasts only for the "
+    "session you have open, and every change it makes is undoable. "
     "Connections are accepted from this computer only, need the token shown under Connection details, and are "
     "off again the next time Land Painter starts.</p>"
     "<p>Allow connections?</p>")
@@ -134,13 +139,13 @@ class Connections(QObject):
         super().__init__(parent)
         self.path = path or config_path()
         self._settings: Settings | None = None  # read on first use, so opening a window touches no file
-        self.access = READ_ONLY  # the only level in this phase; never saved
+        self.access = READ_ONLY  # never saved: every fresh session starts here (see ``set_access``)
         self.activity: deque[Call] = deque(maxlen=ACTIVITY_KEPT)
         self.bridge = Bridge(self)
         self.server: McpServer | None = None
         # The revision a model sees must keep rising across session replacements, so each
         # session's own counter is offset by everything counted before it.
-        self._revision_base = 0
+        self._revision_offset = 0
         self._revision_session = None
         self._revision_seen = 0
 
@@ -186,10 +191,21 @@ class Connections(QObject):
         server.stop()
         self.changed.emit()
 
+    def set_access(self, access: str) -> None:
+        """Read-only or Full. Takes effect on the next tool call. Never saved: ``install`` puts
+        it back to Read-only for every new window, which is every session created or opened
+        (including the reload after a Data Sources change), so a model never finds itself with
+        write access to a session nobody granted it for."""
+        if access not in ACCESS_LABELS:
+            raise ValueError(access)
+        if access != self.access:
+            self.access = access
+            self.changed.emit()
+
     def status(self) -> str:
         if self.server is None:
             return ""
-        text = f"AI connections on · {ACCESS_LABELS[self.access]} · port {self.server.port}"
+        text = f"AI connections on · {ACCESS_LABELS[self.access]} access · port {self.server.port}"
         if self.activity:
             text += f" · last call {self.activity[-1].time:%H:%M:%S}"
         return text
@@ -210,12 +226,33 @@ class Connections(QObject):
         session = window.session
         if session is not self._revision_session:
             if self._revision_session is not None:
-                self._revision_base = self._revision_seen + 1
+                # Past anything the model can have seen: the last call may itself have been an
+                # edit, which moved the old session's counter one beyond what was read here.
+                self._revision_offset = self._revision_seen + 2
             self._revision_session = session
-        self._revision_seen = self._revision_base + session.revision
+        self._revision_seen = self._revision_offset + session.revision
         panel = getattr(window, "land_panel", None)
-        return Context(session, self._revision_seen, self.access, window.selected,
-                       panel.neighborhood if panel is not None and panel.dirty else None)
+        return Context(session, self._revision_offset, self.access, window.selected,
+                       panel.neighborhood if panel is not None and panel.dirty else None,
+                       busy=self._busy(), client=self.client_name(), writer=window)
+
+    @staticmethod
+    def _busy() -> str | None:
+        """Why an edit can't be taken right now. Tool calls run between the UI's events, and so
+        also inside a modal dialog's event loop, where the dialog may hold state an edit would
+        pull out from under it (the adjustment dialog works from a base land table)."""
+        modal = QApplication.activeModalWidget()
+        if modal is None:
+            return None
+        title = modal.windowTitle()
+        return f"the user has a dialog open in Land Painter ({title})" if title else \
+            "the user has a dialog open in Land Painter"
+
+    def client_name(self) -> str:
+        """What the connected client calls itself (from its ``initialize``), for attributing edits."""
+        info = self.server.client_info if self.server is not None else {}
+        name = info.get("title") or info.get("name")
+        return " ".join(str(name).split())[:40] if name else "AI model"
 
     def _log(self, name: str, arguments: dict, error: str | None) -> None:
         # Called on the server thread. A deque append is atomic; the signal is queued to the UI.
@@ -259,33 +296,52 @@ class _Indicator(QLabel):
         self._state = state
         state.changed.connect(self.refresh)
         state.called.connect(self.refresh)
-        self.setToolTip("An AI model can read this session. Turn it off under Tools → AI Model Connections.")
         self.refresh()
 
     def refresh(self) -> None:
         text = self._state.status()
+        full = self._state.access == FULL
         self.setText(text)
+        self.setStyleSheet(f"color: {AMBER}; font-weight: bold" if full else "")
+        self.setToolTip(("An AI model can read this session and apply land tables to it." if full
+                         else "An AI model can read this session. It cannot change it.")
+                        + " Change this under Tools → AI Model Connections.")
         self.setVisible(bool(text))
 
 
 def install(window, tools_menu: QMenu, state: Connections | None = None) -> QMenu:
     """Add the AI Model Connections submenu to a main window's Tools menu, and the status-bar
-    indicator. Every window shares the application's one server."""
+    indicator. Every window shares the application's one server.
+
+    A new window is a new session (created, opened, or reloaded), so access goes back to
+    Read-only here: Full is granted for the session in front of the user, each time."""
     state = state or connections()
+    state.set_access(READ_ONLY)
     menu = tools_menu.addMenu("&AI Model Connections")
 
     allow = QAction("&Allow connections", menu)
     allow.setCheckable(True)
     allow.setChecked(state.running)
     allow.triggered.connect(lambda checked: _toggle(window, state, checked, allow))
-    access = QAction(f"Access: {ACCESS_LABELS[state.access]}", menu)
-    access.setEnabled(False)
-    access.setToolTip("A connected model can read and run what-if previews. It cannot change the session.")
+    access = QMenu("A&ccess", menu)
+    access.setToolTipsVisible(True)
+    levels = QActionGroup(access)
+    for level, text in ACCESS_MENU.items():
+        choice = levels.addAction(text)
+        choice.setCheckable(True)
+        choice.setData(level)
+        choice.triggered.connect(lambda _checked, level=level: _set_access(window, state, level))
+        access.addAction(choice)
+    levels.actions()[0].setToolTip("A connected model can read everything and run what-if previews. It cannot "
+                                   "change the session.")
+    levels.actions()[1].setToolTip("A connected model can also apply land tables itself. Each change is one "
+                                   "undoable action, labelled in the Undo menu. Lasts for this session only.")
     details = QAction("&Connection details…", menu)
     details.triggered.connect(lambda: ConnectionDetails(state, window).exec())
     activity = QAction("Ac&tivity…", menu)
     activity.triggered.connect(lambda: _show_activity(window, state))
-    menu.addActions([allow, access])
+    menu.addAction(allow)
+    menu.addMenu(access)
     menu.addSeparator()
     menu.addActions([details, activity])
     menu.setToolTipsVisible(True)
@@ -293,6 +349,9 @@ def install(window, tools_menu: QMenu, state: Connections | None = None) -> QMen
     def sync() -> None:
         allow.setChecked(state.running)
         details.setEnabled(state.running)
+        access.setTitle(f"A&ccess: {ACCESS_LABELS[state.access]}")
+        for choice in levels.actions():
+            choice.setChecked(choice.data() == state.access)
 
     menu.aboutToShow.connect(sync)
     sync()
@@ -325,6 +384,13 @@ def _toggle(window, state: Connections, on: bool, action: QAction) -> None:
     note = "" if state.server.port == state.settings.port else (
         f" (port {state.settings.port} was taken: clients set up for it must be pointed at this one)")
     window.statusBar().showMessage(f"AI model connections are on at {state.url}{note}", 10000)
+
+
+def _set_access(window, state: Connections, access: str) -> None:
+    state.set_access(access)
+    window.statusBar().showMessage(
+        "A connected AI model can now apply land tables to this session. Each change can be undone."
+        if access == FULL else "A connected AI model can read this session and cannot change it.", 8000)
 
 
 def _show_activity(window, state: Connections) -> None:

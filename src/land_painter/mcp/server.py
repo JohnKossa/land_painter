@@ -101,6 +101,7 @@ class McpServer:
         self.instructions = instructions
         self.run = run
         self.log = log
+        self.client_info: dict = {}  # the clientInfo of the latest client to initialize
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -162,6 +163,8 @@ class McpServer:
 
     def _dispatch(self, method: str, params: dict) -> dict:
         if method == "initialize":
+            if isinstance(params.get("clientInfo"), dict):
+                self.client_info = params["clientInfo"]
             requested = params.get("protocolVersion")
             result = {
                 "protocolVersion": requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],

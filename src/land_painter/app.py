@@ -532,19 +532,62 @@ class MainWindow(SessionFilesMixin, QMainWindow):
             self._view = self.menuBar().addMenu("&View")
         return self._view
 
+    # --- Land table edits ------------------------------------------------------------------
+    # One entry point each for the user's edits and a connected AI model's (``origin`` set):
+    # journal the action, then refresh everything that shows land values. A model's edit is
+    # announced in the status bar, and leaves the user's unapplied draft (necessarily on
+    # another neighborhood: see ``mcp.tools``) alone.
+
+    def apply_land_table(self, neighborhood: int, table, origin: dict | None = None) -> bool:
+        """Set a neighborhood's land table as one undoable action; False if it was already that."""
+        keep_draft = origin is not None and self.land_panel.dirty  # asked before the applied table moves
+        if not self.session.set_land_table(neighborhood, table, origin):
+            return False
+        self._values_changed(keep_draft)
+        if origin is not None:
+            name = self.session.neighborhoods.neighborhoods[neighborhood].name
+            self._announce(origin, f"{'removed' if table is None else 'changed'} the land table of {name}")
+        return True
+
+    def apply_table_to_children(self, neighborhood: int, origin: dict | None = None) -> int:
+        """Copy a neighborhood's land table to its direct children; returns how many changed."""
+        keep_draft = origin is not None and self.land_panel.dirty
+        n = self.session.apply_table_to_children(neighborhood, origin)
+        if n:
+            self._values_changed(keep_draft)
+            if origin is not None:
+                name = self.session.neighborhoods.neighborhoods[neighborhood].name
+                self._announce(origin, f"applied {name}'s land table to {n:,} child neighborhoods")
+        return n
+
+    def undo_table_edit(self, origin: dict | None = None):
+        """Undo the latest action, which the caller has checked is a land table edit (so only
+        land values change, not neighborhoods or sale flags). Returns the undone action."""
+        keep_draft = origin is not None and self.land_panel.dirty
+        action = self.session.undo()
+        if action is not None:
+            self._values_changed(keep_draft)
+            if origin is not None:
+                self._announce(origin, f"undid its own {action.label}", with_rationale=False)
+        return action
+
+    def _announce(self, origin: dict, what: str, with_rationale: bool = True) -> None:
+        text = f"{origin.get('client') or 'An AI model'} {what}"
+        if with_rationale and origin.get("rationale"):
+            text += f": {origin['rationale']}"
+        self.statusBar().showMessage(text + "  (Ctrl+Z to undo)" if with_rationale else text, 15000)
+
     def _apply_land_table(self, neighborhood: int, table) -> None:
-        if self.session.set_land_table(neighborhood, table):
-            self._values_changed()
+        self.apply_land_table(neighborhood, table)
 
     def _apply_table_to_children(self, neighborhood: int) -> None:
-        n = self.session.apply_table_to_children(neighborhood)
+        n = self.apply_table_to_children(neighborhood)
         self.statusBar().showMessage(f"Land table applied to {n:,} child neighborhoods" if n
                                      else "All child neighborhoods already have this land table", 5000)
-        if n:
-            self._values_changed()
 
-    def _values_changed(self) -> None:
-        self.land_panel.reload()
+    def _values_changed(self, keep_draft: bool = False) -> None:
+        if not keep_draft:
+            self.land_panel.reload()  # re-reads the applied table, dropping any unapplied draft
         if self.sales_pane is not None:
             self.sales_pane.model.refresh()
             self._sales_changed()  # land values changed the ratios, so recolour the overlay
