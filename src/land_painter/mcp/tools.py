@@ -27,7 +27,7 @@ import numpy as np
 import polars as pl
 
 from .. import compare as cmp
-from .. import groupby, size_fit
+from .. import groupby, levels, size_fit
 from ..actions import ApplyTableToChildren, SetLandTable, SetLandTables, SetSaleFlags
 from ..allocation import amenity_allocation
 from ..data.config import (
@@ -125,9 +125,10 @@ A regional job, step by step. (1) Find the neighborhoods: list_neighborhood_metr
 parcel_filter. Use the ids it returns; never work an id out from a name or a position. (2) See where they \
 stand against the previous roll: pooled_ratio_study. (3) Before treating neighborhoods alike, or borrowing \
 one's figures for another, check that they are alike: compare_neighborhoods. (4) Choose a structure (unit \
-and adjustments) and the rates, and say what each rate rests on: fit_size_curve gives the shape the sales \
-and the roll trace out over the whole set, and a level for each neighborhood; where a neighborhood has few \
-sales, lean on the wider area and say so. (5) preview_land_tables, and compare its pooled result with the roll's. (6) \
+and adjustments) and the rates, and say what each rate rests on: replicate_roll says what unit and curve \
+the roll itself used; fit_size_curve gives the shape the sales and the roll trace out over the whole set; \
+propose_levels gives each neighborhood a level that leans on the roll where its own sales are few, with a \
+leave-one-out check of how far to lean. (5) preview_land_tables, and compare its pooled result with the roll's. (6) \
 set_land_tables, then read the neighborhoods its result lists: they are the flagged ones.
 
 Two markets. Vacant and improved sales often disagree, and neither is right by default: unbuilt land in a \
@@ -2149,6 +2150,182 @@ def fit_size_curve(ctx: Context, arguments: dict) -> dict:
                          "Their scales are not supported by their own evidence: use the region's level for them, "
                          "or say what you rest theirs on.")
     return {"neighborhoods": len(indices), "unit": unit, "breakpoints": breakpoints} | result | {"notes": notes}
+
+
+def _k(value: float) -> float | None:
+    """A k for a result: None for "the anchor only" (infinity, which JSON can't hold)."""
+    return None if value != value or value == float("inf") else value
+
+
+MARKET_LEVEL = obj({
+    "sales": INT, "own": described(N_NUM, "The level its own sales give; null without sales"),
+    "anchor": described(NUM, "What it leans on"), "weight": described(NUM, "On its own sales, 0 to 1"),
+    "level": described(NUM, "The proposal: a rate when solves is rate, a scale when it is scale"),
+    "margin": described(N_NUM, "Roughly how far off the level could be, as a fraction of it (0.06: within about "
+                               "6%). Narrower with more sales, with sales that agree, and with sales that are a "
+                               "large share of the neighborhood's parcels in this market. Approximate"),
+}, nullable=True)
+LEVEL_SUMMARY = obj({
+    "problem": described(N_STR, "Why nothing is proposed for this market"),
+    "sales": INT,
+    "anchor": described(N_STR, "roll: where the roll had each neighborhood, moved by shift. region: the set's "
+                               "own level, where no roll land value is mapped"),
+    "shift": described(N_NUM, "With the roll as anchor: the market's level ÷ the roll's, across the set"),
+    "anchor_margin": described(N_NUM, "The margin of a neighborhood with only its anchor to go on"),
+    "k": described(N_NUM, "The sales at which a neighborhood's own sales weigh as much as its anchor. null: "
+                          "the anchor only"),
+    "k_chosen_by": described(N_STR, "leave_one_out, or given"),
+    "k_table": described(arr(obj({
+        "k": described(N_NUM, "0: sales only. null: the anchor only"),
+        "leave_one_out_cod": N_NUM, "leave_one_out_median": N_NUM,
+        "in_sample_cod": N_NUM, "in_sample_median": N_NUM})),
+        "Each candidate k scored by predicting every sale from a level worked out without it. in_sample "
+        "flatters, because each sale helped set its own level; judge by leave_one_out"),
+}, ["problem", "sales"])
+
+
+@tool("propose_levels",
+      "A level for each of a set of neighborhoods that share a structure: the regional step between a shape "
+      "and a batch of tables. Changes nothing, and proposes; you state the rates you apply. A neighborhood's "
+      "level blends two estimates: its own sales, and an anchor, which is where the previous roll had it, "
+      "moved by how far the market has shifted from the roll across the set. The weight on its own sales is "
+      "n ÷ (n + k) for its n sales. k is not a guess: each candidate is scored by leave-one-out (every sale "
+      "predicted from a level worked out without it) and the best is used; k_table shows them all, so you can "
+      "see whether leaning on the anchor helps here and pass another k. Vacant and improved sales get separate "
+      "proposals and are never blended: which to follow, or what lies between, is a call to make with the "
+      "appraiser for the place in question. With table, every neighborhood is levelled under that structure; "
+      "without, each under its own applied table. A flat rate is proposed as a rate; a marginal rate table "
+      "keeps its shape and is proposed as a scale. Feed the levels to preview_land_tables as each edit's rate "
+      "or scale. Each level has a margin: judge how far to trust one by that, not by a count of sales. "
+      "Where the roll booked land low (see split_check), the roll is a poor anchor: say so.",
+      arguments={"neighborhoods": described(arr(INT), "Neighborhood ids"),
+                 "include_children": described(BOOL, "With neighborhoods: also everything under each"),
+                 **NEIGHBORHOOD_FILTERS,
+                 "table": brief(TEMPLATE_SCHEMA, "The structure to level every neighborhood under (default: each "
+                                                 f"one's own applied table). A flat rate in it is ignored. "
+                                                 f"{TEMPLATE_FORMAT}"),
+                 "k": described(NUM, "Fix k in place of letting leave-one-out choose: 0 for sales only, a very "
+                                     "large number for the anchor only"),
+                 "anchor": described({"type": "string", "enum": [levels.ROLL, levels.REGION]},
+                                     "What thin neighborhoods lean on (default roll, where roll land is mapped)"),
+                 **page_arguments()},
+      result={"vacant": LEVEL_SUMMARY, "improved": LEVEL_SUMMARY,
+              "not_levelled": described(INT, "Neighborhoods left out for having no land table to level"),
+              "total": INT, "offset": INT,
+              "neighborhoods": arr(obj({
+                  "id": INT, "name": STR, "solves": described(STR, "rate or scale"),
+                  "current": described(N_NUM, "Its applied flat rate (or 1, its curve as it stands)"),
+                  "roll": described(N_NUM, "The level the roll had it at, in the same terms"),
+                  "vacant": MARKET_LEVEL, "improved": MARKET_LEVEL}, ["id", "name", "solves"])),
+              "notes": arr(STR)},
+      rows="neighborhoods")
+def propose_levels(ctx: Context, arguments: dict) -> dict:
+    session, model = ctx.session, ctx.session.neighborhoods
+    limit, offset = _page(arguments)
+    indices = _neighborhood_set(ctx, arguments)
+    if not indices:
+        raise ToolError("No neighborhoods match, so there is nothing to level.")
+    given = validate.template(session.dataset, arguments["table"])[0] if "table" in arguments else None
+    k = arguments.get("k")
+    if k is not None and (isinstance(k, bool) or not isinstance(k, (int, float)) or not k >= 0):
+        raise ToolError("k must be a number, 0 or more")
+    anchor = _choice(arguments, "anchor", (levels.ROLL, levels.REGION), levels.ROLL)
+
+    def structure(neighborhood: int) -> LandTable | None:
+        """The table at level 1: a flat rate becomes 1, so its level is the rate; a curve stays as it is."""
+        table = given if given is not None else model.neighborhoods[neighborhood].table
+        return None if table is None else levels.at_level_one(table)
+
+    found = {market: levels.propose_levels(session, indices, market, structure, k, anchor)
+             for market in (levels.VACANT, levels.IMPROVED)}
+
+    def summary(p: levels.LevelProposal) -> dict:
+        return {"problem": p.problem, "sales": p.n, "anchor": p.anchor if p.problem is None else None,
+                "shift": serialize.rounded(p.shift, 4), "anchor_margin": serialize.rounded(p.anchor_margin, 3),
+                "k": _k(p.k) if p.problem is None else None,
+                "k_chosen_by": None if p.problem else "given" if p.k_given else "leave_one_out",
+                "k_table": [{"k": _k(s.k), "leave_one_out_cod": serialize.rounded(s.loo_cod, 2),
+                             "leave_one_out_median": serialize.rounded(s.loo_median, 4),
+                             "in_sample_cod": serialize.rounded(s.cod, 2),
+                             "in_sample_median": serialize.rounded(s.median, 4)} for s in p.scores]}
+
+    by_market = {market: {level.neighborhood: level for level in p.levels} for market, p in found.items()}
+    levelled = [n for n in indices if structure(n) is not None]
+    rows = []
+    for n in levelled[offset:offset + limit]:
+        applied = model.neighborhoods[n].table
+        marginal = isinstance(structure(n).rate, MarginalRate)
+        row = {"id": n, "name": model.neighborhoods[n].name, "solves": "scale" if marginal else "rate",
+               "current": 1.0 if marginal and given is None else getattr(applied.rate, "rate", None)
+               if applied is not None and given is None else None, "roll": None}
+        for market in (levels.VACANT, levels.IMPROVED):
+            level = by_market[market].get(n)
+            row[market] = None if level is None else {
+                "sales": level.n, "own": serialize.rounded(level.own, 4), "anchor": round(level.anchor, 4),
+                "weight": round(level.weight, 3), "level": round(level.level, 4),
+                "margin": serialize.rounded(level.margin, 3)}
+            if level is not None and level.roll is not None:
+                row["roll"] = round(level.roll, 4)
+        rows.append(row)
+    notes = []
+    for market, p in found.items():
+        chosen = p.score()
+        if p.problem is None and chosen is not None and chosen.loo_cod is not None and chosen.cod is not None \
+                and chosen.loo_cod > 1.5 * chosen.cod + 2:
+            notes.append(f"{market}: predicting held-out sales scatters much more than the in-sample figure "
+                         f"(COD {chosen.loo_cod:.1f} against {chosen.cod:.1f}). The levels are tuned to few sales: "
+                         "treat them as weaker than they look.")
+    if all(p.problem is None for p in found.values()):
+        notes.append("Two markets, two sets of levels. Neither is the answer by default: choose with the "
+                     "appraiser, place by place.")
+    return {"vacant": summary(found[levels.VACANT]), "improved": summary(found[levels.IMPROVED]),
+            "not_levelled": len(indices) - len(levelled), "total": len(levelled), "offset": offset,
+            "neighborhoods": rows, "notes": notes}
+
+
+@tool("replicate_roll",
+      "What the previous roll did, as far as a unit and a size curve can say: for each unit of measure, the "
+      "one rate and the marginal rate table that come closest to the roll's land values over one neighborhood "
+      "or a set sharing a shape, best first. Changes nothing. Use it for the roll's benchmark before changing "
+      "anything: which unit it valued by, how its value fell off with size, and how tightly (cod) it followed "
+      "that. It takes out no adjustments and looks for none, because any field tied to location would pass for "
+      "one; the scatter left over is where the roll's own adjustments and judgments live. A curve that "
+      "reproduces the roll is a description of the roll, not a recommendation.",
+      arguments={"neighborhoods": described(arr(INT), "Neighborhood ids"),
+                 "include_children": described(BOOL, "With neighborhoods: also everything under each"),
+                 **NEIGHBORHOOD_FILTERS,
+                 "breakpoints": described(INT, f"Breakpoints to fit in each unit's curve, 0 to "
+                                               f"{size_fit.MAX_BREAKPOINTS} (default 2)")},
+      result={"neighborhoods": INT,
+              "problem": described(N_STR, "Why there is nothing to say"),
+              "best_unit": described(N_STR, "The unit that reproduces the roll most closely"),
+              "units": arr(obj({
+                  "unit": STR, "parcels": INT, "problem": N_STR,
+                  "cod": described(N_NUM, "How closely this unit reproduces the roll: the better of its curve "
+                                          "and its one rate"),
+                  "flat_rate": N_NUM, "flat_cod": N_NUM,
+                  "rate": described(N_OBJ, "The marginal rate table nearest the roll, ready to be a table's "
+                                           "rate; null for Lot"),
+                  "curve_cod": N_NUM, "left_out": INT}, ["unit", "parcels"]))})
+def replicate_roll(ctx: Context, arguments: dict) -> dict:
+    session = ctx.session
+    indices = _neighborhood_set(ctx, arguments)
+    if not indices:
+        raise ToolError("No neighborhoods match, so there is nothing to describe.")
+    breakpoints = _integer(arguments.get("breakpoints", 2), "breakpoints")
+    if not 0 <= breakpoints <= size_fit.MAX_BREAKPOINTS:
+        raise ToolError(f"breakpoints must be from 0 to {size_fit.MAX_BREAKPOINTS}")
+    found = size_fit.replicate_roll(session, indices, breakpoints)
+    if not found:
+        return {"neighborhoods": len(indices), "best_unit": None, "units": [],
+                "problem": "No previous roll land value is mapped in this session."}
+    best = found[0] if found[0].cod is not None else None
+    return {"neighborhoods": len(indices), "problem": None, "best_unit": best.unit if best else None, "units": [{
+        "unit": r.unit, "parcels": r.n, "problem": r.problem if r.fit is None and r.flat_cod is None else None,
+        "cod": serialize.rounded(r.cod, 2), "flat_rate": r.flat_rate, "flat_cod": serialize.rounded(r.flat_cod, 2),
+        "rate": r.fit.rate.to_dict() if r.fit is not None else None,
+        "curve_cod": serialize.rounded(r.fit.cod, 2) if r.fit is not None else None,
+        "left_out": r.fit.left_out if r.fit is not None else 0} for r in found]}
 
 
 # Many neighborhoods at once. Tables are named once and then assigned, each neighborhood with

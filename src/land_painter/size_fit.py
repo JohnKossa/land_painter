@@ -266,3 +266,52 @@ def fit_market(session, neighborhoods: list[int], unit: str, market: str, breakp
     """The size curve of one market over ``neighborhoods``; see the module's notes."""
     units, value, groups = evidence(session, neighborhoods, unit, market, table)
     return fit_curve(units, value, breakpoints, groups, intercept)
+
+
+# --- What the roll did --------------------------------------------------------------------------
+
+
+@dataclass
+class RollUnit:
+    """How well one unit of measure reproduces the previous roll's land values."""
+    unit: str
+    n: int  # parcels with a roll value and this unit
+    flat_rate: float | None  # the one rate (for Lot, the one value) nearest the roll
+    flat_cod: float | None  # COD of that ÷ the roll: how far the roll is from one rate
+    fit: CurveFit | None  # the size curve nearest the roll; None for Lot, or with a problem
+    problem: str | None = None
+
+    @property
+    def cod(self) -> float | None:
+        """The better of the curve and the one rate: how closely this unit reproduces the roll."""
+        return self.fit.cod if self.fit is not None else self.flat_cod
+
+
+def replicate_roll(session, neighborhoods: list[int], breakpoints: int = 2) -> list[RollUnit]:
+    """For each unit of measure, the rate and the size curve that come closest to the previous
+    roll's land values over ``neighborhoods`` (sharing a shape, each at its own level), best
+    first. This describes the roll's unit and its curve and nothing more: no adjustment is
+    taken out and none is looked for, since any field tied to location would pass for one.
+    Empty when no roll land value is mapped."""
+    dataset = session.dataset
+    if ROLL_LAND not in dataset.parcels.columns:
+        return []
+    found = []
+    for unit in dataset.unit_names():
+        bare = LandTable(unit, FlatRate(0.0))  # no adjustments: the roll as it stands
+        units, value, groups = evidence(session, neighborhoods, unit, "roll", bare)
+        if len(units) < MIN_POINTS:
+            found.append(RollUnit(unit, len(units), None, None, None,
+                                  f"Needs at least {MIN_POINTS} parcels with a roll value (found {len(units)})."))
+            continue
+        fit = fit_curve(units, value, breakpoints, groups)
+        if isinstance(fit, CurveFit):
+            found.append(RollUnit(unit, fit.n, fit.flat_rate, fit.flat_cod, fit))
+            continue
+        # Every parcel the same size (the Lot unit): one value per neighborhood is all there is to fit.
+        level = np.ones(len(units))
+        for g in np.unique(groups):
+            level[groups == g] = float(np.median(value[groups == g]))
+        middle = float(np.median(level))
+        found.append(RollUnit(unit, len(units), middle / float(np.median(units)), cod(level / value), None, fit))
+    return sorted(found, key=lambda r: (r.cod is None, r.cod if r.cod is not None else 0.0))

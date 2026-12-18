@@ -79,7 +79,10 @@ def representative_calls(session, rich: bool) -> list[tuple[str, dict]]:
         ("list_neighborhoods", {"within": 0, "has_table": False}),
     ]
     if rich:
-        calls += [("fit_size_curve", {"neighborhoods": [A, B], "breakpoints": 1}),
+        calls += [("propose_levels", {"neighborhoods": [A, B]}),
+                  ("propose_levels", {"within": 0, "table": {"unit": "Area"}, "k": 5, "anchor": "region", "limit": 2}),
+                  ("replicate_roll", {"neighborhoods": [A, B]}), ("replicate_roll", {"within": 0, "breakpoints": 0}),
+                  ("fit_size_curve", {"neighborhoods": [A, B], "breakpoints": 1}),
                   ("fit_size_curve", {"within": 0, "unit": "area", "market": "roll", "intercept": True,
                                       "breakpoints": 0})]
         lake = {"terms": [{"field": "view", "op": "in", "values": ["LAKE"]}]}
@@ -165,7 +168,7 @@ def test_every_tool_result_fits_its_schema_and_changes_nothing(tmp_path, rich):
 
 def test_tool_names_and_descriptions_are_unique_and_present():
     names = [spec.name for spec in tools.SPECS]
-    assert len(names) == len(set(names)) == 30
+    assert len(names) == len(set(names)) == 32
     assert all(len(spec.description) > 40 for spec in tools.SPECS)
     listed = tools.mcp_tools(lambda: None)
     assert [t.name for t in listed] == names and all(t.output_schema for t in listed)
@@ -977,7 +980,7 @@ def test_rows_are_held_to_a_size_budget(session, monkeypatch):
     assert len(run(session, "list_neighborhoods")["neighborhoods"]) == 1  # always at least one row
     assert {s.name for s in tools.SPECS if s.rows} == {
         "list_neighborhoods", "list_neighborhood_metrics", "query_parcels", "query_sales", "split_check",
-        "summarize_parcels", "summarize_sales", "preview_land_tables", "set_land_tables"}
+        "summarize_parcels", "summarize_sales", "preview_land_tables", "set_land_tables", "propose_levels"}
 
 
 def test_metrics_leave_out_units_with_no_evidence(session, tmp_path):

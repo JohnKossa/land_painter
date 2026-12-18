@@ -159,7 +159,7 @@ def test_a_client_reads_the_live_session(qapp, state, window, session):
     assert state.running and state.url.startswith("http://127.0.0.1:")
 
     listed = in_thread(qapp, lambda: rpc(state, "tools/list"))["result"]["tools"]
-    assert len(listed) == 30 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 25
+    assert len(listed) == 32 and sum(t["annotations"]["readOnlyHint"] for t in listed) == 27
     hello = in_thread(qapp, lambda: rpc(state, "initialize", {"protocolVersion": "2025-06-18"}))["result"]
     assert hello["serverInfo"]["name"] == "land-painter" and "read_only" in hello["instructions"]
 
@@ -229,6 +229,7 @@ def test_official_sdk_client_conformance(qapp, state, window):
         "summarize_parcels": {"group_by": "view", "value": "land_value"},
         "summarize_sales": {"group_by": "quarter"}, "solve_rate": {"neighborhood": A},
         "fit_size_curve": {"neighborhoods": [A, B]},
+        "propose_levels": {"neighborhoods": [A, B]}, "replicate_roll": {"neighborhoods": [A]},
         "list_neighborhoods": {"parcel_filter": lake},
         "preview_land_tables": {"tables": {"lot": {"unit": "Lot"}},
                                 "edits": [{"neighborhood": B, "table": "lot", "rate": 9}]},
@@ -255,7 +256,7 @@ def test_official_sdk_client_conformance(qapp, state, window):
             return hello, names, results, refused
 
     hello, names, results, refused = in_thread(qapp, lambda: asyncio.run(client()))
-    assert hello.server_info.name == "land-painter" and len(names) == 30
+    assert hello.server_info.name == "land-painter" and len(names) == 32
     for name, result in results.items():
         assert not result.is_error and "revision" in result.structured_content, name
         assert result.structured_content["session"] == 1, name

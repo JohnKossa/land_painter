@@ -1,6 +1,6 @@
 # MCP Server — Design
 
-Status: **phases 0 to 3 are built, steps A and B from the second run, marginal rate tables in the app and the tools, the size fit, and step E (both markets, field categories, Check against market)** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; Full access: the editing tools, the access switch, attribution and the mid-edit refusals; then the changes from the first county-scale run: a session id, smaller results, the arithmetic tools and batch edits). The changes that run asked of the app itself (both markets in Guess and the ranking, field categories) are planned, not built. Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
+Status: **phases 0 to 3 are built, steps A and B from the second run, marginal rate tables in the app and the tools, the size fit, step E (both markets, field categories, Check against market), and step F in the tools (rate proposer, roll replication)** (the spike; read-only access: the server in the app, every Reading and Checking tool, and the Neighborhood Metrics view; Full access: the editing tools, the access switch, attribution and the mid-edit refusals; then the changes from the first county-scale run: a session id, smaller results, the arithmetic tools and batch edits). The changes that run asked of the app itself (both markets in Guess and the ranking, field categories) are planned, not built. Packaging, Copilot and everything after are design only. Where the build departed from the design, the text below has been brought in line and the difference is listed under [As built](#as-built-phase-1). Decisions marked **Proposed** are recommendations; the ones that need your call are collected under [Open questions](#open-questions).
 
 # Purpose
 
@@ -647,7 +647,7 @@ A session with a marginal table in it won't open in a build from before this.
 | **C. Marginal rate tables** (built) | The rate model, its evaluation and storage; the editor with the sales scatterplot and draggable breakpoints; then the table JSON, validation, a `scale` on batch edits and `solve_rate` for it. See [the design](#the-design) | The app, the session file, then MCP |
 | **D. Size fit** (built) | The curve fitted from each market and from the roll, shown in the editor and returned by a tool | Core, the editor, MCP |
 | **E. Both markets and field categories** (built) | Phase 4 as already recorded: two figures in Guess and the ranking, field categories at import, the amenity check's scope and verdict | The app, the session file, MCP |
-| **F. Rate proposer, roll replication** | After the method is settled | Core, a view in the app, MCP |
+| **F. Rate proposer, roll replication** (built: core, tools, and the Propose Levels view) | After the method is settled | Core, a view in the app, MCP |
 
 A and B are built (below). C is the one that changes what a land table is, and D, and much of F, wait on it.
 
@@ -729,6 +729,95 @@ In the tools: `suggest_adjustment_amount` answers under `vacant` and `improved` 
 * The guess reads every characteristic column of every parcel-level file once. On a large county that is a noticeable pause on the review screen and on first opening an old session; it has not been timed on one.
 
 **Tested** as the other steps are, and the import wizard was driven offscreen through to the review screen with the new column. **Not yet tried** by hand or on a county.
+
+### Step F: the rate proposer and roll replication
+
+Built in the core and as tools. No view in the app yet: that is the part still to design. Run on test data only.
+
+#### Decided
+
+1. **What a thin neighborhood leans on:** where the previous roll had it, moved by how far the market has shifted from the roll across the set. Without roll land values, the set's own level.
+2. **How strongly:** the weight on a neighborhood's own sales is n ÷ (n + k) for its n sales, so k is the number of sales at which its sales are trusted as much as its anchor. **k is chosen by leave-one-out, from a table that is shown.** Each candidate (0, 1, 2, 5, 10, 20, 50, and the anchor only) is scored by predicting every sale from a level worked out without that sale; the one whose predictions scatter least is used. The table is returned whole, so it can be seen whether leaning on the anchor helps in this region at all, and another k can be given. No number has to be supplied up front. The cost, accepted: k can differ between regions, so the same number of sales can count for more in one place than another.
+3. **Both markets, kept apart.** Vacant and improved sales get separate proposals, never blended. Picking one, or a point between them, is a one-off judgment about a place.
+4. **Leave-one-out beside in-sample,** for every candidate k. In-sample flatters, because each sale helped set its own neighborhood's level.
+5. **It proposes; it applies nothing.** The model, or the assessor, states the rates.
+6. **Roll replication goes as far as the unit and the size curve,** and no further. No adjustments are taken out or looked for: any field tied to location would pass for one.
+
+#### As built
+
+**`levels.propose_levels`, and the tool of the same name.** For a set of neighborhoods and one market:
+
+* Each sale says what its neighborhood's level is: the base value it implies (its market land value with the adjustments taken out) ÷ the structure's value for that parcel at level 1. A neighborhood's own level is the median of those.
+* The roll's level for a neighborhood is the same thing from its parcels' roll land values. The shift is the median, over the set's sales, of a sale's level ÷ its neighborhood's roll level. The anchor is the roll's level times the shift.
+* The proposal blends the two in logs, with the weight above. A neighborhood with no sales takes its anchor. One the roll says nothing about leans on the set's own level.
+* With a `table`, every neighborhood is levelled under that structure; without, each under its own applied table, and those with none are counted as not levelled. A flat rate is proposed as a rate (any rate in the structure is ignored); a marginal rate table keeps its shape and is proposed as a scale. A row says which.
+* The result is one row per neighborhood with both markets side by side (sales, own level, anchor, weight, proposal), paged and held to the size budget; and for each market the anchor used, the shift, k, who chose it, and the table of candidates with leave-one-out and in-sample COD and median.
+* It notes when held-out sales scatter much more than the in-sample figure says, and that two markets mean two sets of levels.
+* The levels go straight into `preview_land_tables` as each edit's `rate` or `scale`.
+
+**`size_fit.replicate_roll`, and the tool of the same name.** For each unit of measure, the one rate and the marginal rate table nearest the roll's land values over the set (one shape, a level per neighborhood), best first, with the COD of each against the roll. For the Lot unit there is only one value per neighborhood to fit. Nothing is taken out of the roll's values first.
+
+**On test data:** with 20 clean sales in each of 12 neighborhoods and a roll that was a poor guide, leave-one-out chose to lean on the sales (k of 2 or less) and the levels came within 5% of the true rates. With 3 noisy sales each and a good roll it chose to lean on the roll (k of 10 or more), and the blended levels were nearer the truth than the raw ones. Levels fed to a batch preview put the region's median ratio within 3% of 1.
+
+**Choices made that could be otherwise:**
+
+* k is picked by the lowest leave-one-out COD. COD measures scatter about the median, not distance from 1; the median is shown beside it.
+* The shift is worked out from all the sales and is not recomputed with each sale left out. With hundreds of sales the difference is nothing; in a set of a dozen sales it slightly flatters the anchor.
+* A level is a median, as in the size fit, so one wild sale doesn't move it.
+* One k for the whole set and market, not one per neighborhood.
+* The roll is a poor anchor where it booked land low (the split check finds this). The tool's description says so; nothing detects it.
+
+#### The margin on a level
+
+**Decided:** no line is drawn at a number of sales. The right count depends on the neighborhood, so every proposed level carries a margin instead: roughly how far off it could be, as a percent of it.
+
+**As built** (`levels.standard_errors`; each tool row's `margin`, and `anchor_margin` for the market):
+
+* **A neighborhood's own level** is a median of its n sales. Its error is the sales' scatter ÷ √n, times √(1 − n ÷ parcels), where parcels is the neighborhood's parcels in that market. So it narrows with more sales, widens when they disagree, and narrows again when the sales are a large share of the neighborhood: four sales out of 8 parcels is nearly a census.
+* **Parcels in a market:** those with no depreciated cost are the vacant ones. Where no cost is mapped every parcel counts.
+* **The scatter** is the neighborhood's own, with the set's typical scatter counted as one more sale. One or two sales can't say how much they disagree, and this has no cut-off either.
+* **The anchor's error** is how far neighborhoods' own levels sit from their anchors across the set, less the part the sales' own errors account for. Without that subtraction, a region of thin noisy neighborhoods would make a good anchor look bad. A neighborhood with no sales has this as its margin.
+* **The proposal's error** combines the two by the blend's weight.
+* **The margin** is two standard errors, as a percent. It is approximate and is not called a confidence interval.
+
+**Choices made that could be otherwise:**
+
+* The set's scatter counts as one sale when blended into a neighborhood's own. (The first idea was the n ÷ (n + k) weight, but with k of 0 two sales that happen to agree would get a margin of nothing.)
+* Resales count as sales, so a neighborhood can show every parcel sold and a margin of 0 on its own level.
+* Size matters directly only when sales are a large share of the parcels. A large neighborhood's margin is wider mostly because its sales disagree more.
+
+#### The view in the app
+
+The decision was that a model should show its work in the application. Built as **Tools → "Propose Levels…"** (`ui/propose_levels.py`). Run on test data only.
+
+**Decided:**
+
+1. Nothing is chosen for anyone. Every row's "Use" starts empty; buttons fill the selected rows, or every row when none is selected.
+2. "Use" offers Vacant, Improved and Midpoint, and a level can be typed.
+3. "This table for all" stays, off by default, with a warning that it replaces each neighborhood's unit, curve and adjustments.
+4. Roll replication is one line at the top, with a button to see the curve.
+5. The dialog first. A model opening it with its choices filled in waits.
+
+**As built:**
+
+* **Not modal,** like Neighborhood Metrics. It opens on the selected neighborhood and everything under it; the neighborhoods above it can be picked instead. Double-clicking a name selects that neighborhood on the map.
+* **Structure:** each neighborhood's own table (those without one are left out, and counted), or one table for all, taken from any neighborhood above or under the scope.
+* **What thin neighborhoods lean on:** the roll moved by the market, or the region's own level. The roll choice is off where no roll land value is mapped.
+* **The leave-one-out table,** both markets side by side, held-out COD beside in-sample, the row in use marked. Clicking a row in a market's columns uses it for that market; a button goes back to what leave-one-out chose. Beside it, for each market: its sales, what it leans on, who chose k, and the margin of a neighborhood with no sales.
+* **One row per neighborhood:** current, roll, and for each market the sales, own level, proposal and margin. A proposal's text fades as its margin widens, with no step, and the margin is a column to sort by.
+* **"Improved vs vacant"** is the gap between the two proposals, highlighted where their ranges don't overlap.
+* **Midpoint** is halfway in proportion (the geometric mean): as far above one proposal as below the other.
+* **A line under the table** gives the pooled vacant ratio study and the improved median, now and under the choices made.
+* **Apply** writes the chosen rows as one action, the same one a model's `set_land_tables` makes, so it reads "Undo Edit 7 Land Tables". The proposals are then worked out again against the new tables.
+* **A change of k keeps the choices,** and a market's choice follows that market's new proposal. A change of scope, structure or anchor clears them.
+* **If the session changes under the dialog** it says so and will not apply until refreshed.
+* **An unapplied draft in the land table panel is kept.** If the draft is on one of the chosen neighborhoods, nothing is applied and a message says to apply or discard it first.
+
+**Not done:**
+
+* **A model opening this view** with its choices filled in for the assessor to accept.
+* `solve_rate` still takes one neighborhood; for a set this is what to use.
+* The tool list is now 61,400 characters for 32 tools.
 
 ### As built: a region at once (the single-neighborhood tools)
 
@@ -822,7 +911,7 @@ Recorded because they bear on work already in the session, not on the tools:
 
 * The undecided items under [Planned (phase 3)](#planned-phase-3-from-the-first-county-scale-run).
 * Field keys with the file path, still.
-* The method behind a rate proposer and roll replication.
+* Whether a model can open the Propose Levels view with its choices filled in.
 
 ## Shelved
 

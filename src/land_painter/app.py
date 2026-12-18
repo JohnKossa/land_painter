@@ -182,6 +182,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         tools_menu = self.menuBar().addMenu("&Tools")
         action(tools_menu, "&Land/Building Split Check (current roll)…", self._split_check)
         action(tools_menu, "&Neighborhood Metrics…", self._neighborhood_metrics)
+        action(tools_menu, "&Propose Levels…", self._propose_levels)
         # The AI model connection (MCP) feature is a package a build can leave out. This is the
         # one place the rest of the app touches it: when it is there, it adds its own submenu.
         if importlib.util.find_spec("land_painter.mcp") is not None:
@@ -207,6 +208,37 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         dialog.show()
         dialog.raise_()
         dialog.refresh()
+
+    def _propose_levels(self) -> None:
+        """Open the level proposals for the selected neighborhood and everything under it (not
+        modal, so a double-clicked row can be looked at on the map)."""
+        from .ui.propose_levels import ProposeLevelsDialog
+
+        if getattr(self, "session", None) is None:
+            return
+        dialog = getattr(self, "_levels_dialog", None)
+        if dialog is None:
+            dialog = self._levels_dialog = ProposeLevelsDialog(self.session, self, self.apply_chosen_levels)
+            dialog.neighborhoodChosen.connect(self.select_neighborhood)
+        dialog.show()
+        dialog.raise_()
+        dialog.open_on(self.selected)
+
+    def apply_chosen_levels(self, edits: list) -> list[int] | None:
+        """Apply the levels chosen in Propose Levels as one undoable action. An unapplied draft
+        in the land table panel is kept, unless it is on one of these neighborhoods: then
+        nothing is applied and None is returned, since one of the two would have to be lost."""
+        drafting = self.land_panel.dirty
+        if drafting and any(neighborhood == self.selected for neighborhood, _ in edits):
+            name = self.session.neighborhoods.neighborhoods[self.selected].name
+            QMessageBox.information(self, "Land Painter",
+                                    f"{name} has changes in the land table panel that are not applied yet, and it "
+                                    "is one of the neighborhoods chosen here. Apply or discard those first.")
+            return None
+        changed = self.session.set_land_tables(edits)
+        if changed:
+            self._values_changed(keep_draft=drafting)
+        return changed
 
     def select_neighborhood(self, neighborhood: int) -> None:
         """Select a neighborhood on the map and in the panels, as a click on one of its parcels does."""
