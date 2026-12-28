@@ -52,6 +52,14 @@ class Condition:
             result = {">": x > v, ">=": x >= v, "<": x < v, "<=": x <= v, "=": x == v, "≠": x != v}[self.op]
         return result & ~np.isnan(x)
 
+    def mask_coded(self, codes: np.ndarray, code_of: dict[str, int]) -> np.ndarray:
+        """``mask`` for a value list, on a text column held as integer codes (−1 where missing;
+        ``code_of`` maps each value in the column to its code). The same answer as ``mask`` on
+        the text itself, without comparing text for every parcel."""
+        wanted = np.zeros(len(code_of) + 1, dtype=bool)  # the spare last slot is where −1 lands: never wanted
+        wanted[[code_of[v] for v in self.values if v in code_of]] = True
+        return wanted[codes]
+
     def describe(self, field_label: str) -> str:
         if self.op == IN:
             shown = ", ".join(self.values[:4]) + (f", … ({len(self.values)} values)" if len(self.values) > 4 else "")
@@ -78,10 +86,21 @@ class Filter:
 
     def mask(self, parcels: np.ndarray, characteristic: Callable[[str], np.ndarray]) -> np.ndarray:
         """Which of ``parcels`` match every term. ``characteristic(key)`` returns a column
-        for *all* parcels; each term reads its own field. No terms matches everything."""
+        for *all* parcels; each term reads its own field. No terms matches everything.
+
+        Where ``characteristic`` is a method of something that also keeps its text columns as
+        integer codes (``coded(key)``, as ``Dataset`` does), value-list terms are matched on
+        the codes. Land tables are evaluated on every edit and for every preview, over every
+        parcel of a neighborhood, and matching text there was most of the cost.
+        """
+        coded = getattr(getattr(characteristic, "__self__", None), "coded", None)
         result = np.ones(len(parcels), dtype=bool)
         for term in self.terms:
-            result &= term.mask(characteristic(term.field)[parcels])
+            codes = coded(term.field) if coded is not None and term.op == IN else None
+            if codes is not None:
+                result &= term.mask_coded(codes[0][parcels], codes[1])
+            else:
+                result &= term.mask(characteristic(term.field)[parcels])
         return result
 
     @property

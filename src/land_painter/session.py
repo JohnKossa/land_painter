@@ -190,6 +190,9 @@ class Session:
         n_sales = dataset.sales.height if dataset.sales is not None else 0
         self.sale_flags = np.zeros(n_sales, dtype=np.uint8)
         self.land_values = np.full(self.layer.n_parcels, np.nan)  # updated in place
+        # What ``land_values`` was last calculated from (see ``recompute_values``).
+        self._valued_assignment: np.ndarray | None = None
+        self._valued_tables: list[LandTable | None] = []
         self.revision = 0  # goes up on every change, undo and redo (not persisted)
 
     @classmethod
@@ -418,15 +421,40 @@ class Session:
             if end > start:
                 yield int(ordered[start]), order[start:end]
 
-    def recompute_values(self) -> None:
-        """Recalculate every parcel's land value from its neighborhood's land table."""
-        values = np.full(self.layer.n_parcels, np.nan)
-        for neighborhood, parcels in self.parcel_groups():
-            table = self.neighborhoods.neighborhoods[neighborhood].table
-            if table is not None:
-                units = self.dataset.unit_values(table.unit)[parcels]
-                values[parcels] = evaluate(table, units, self.dataset.characteristic, parcels)
-        self.land_values[:] = values
+    def recompute_values(self, everything: bool = False) -> None:
+        """Bring every parcel's land value up to date with its neighborhood's land table.
+
+        A parcel's value depends only on the parcel and the table of the neighborhood it is
+        in, so only the parcels whose neighborhood or whose neighborhood's table changed since
+        the last call are recalculated: editing one land table costs that neighborhood, not
+        the county. ``everything`` recalculates them all regardless.
+        """
+        model = self.neighborhoods
+        assignment = model.assignment
+        tables = [n.table for n in model.neighborhoods]
+        if everything or self._valued_assignment is None:
+            stale = np.arange(self.layer.n_parcels)
+        else:
+            before = self._valued_tables
+            # ``is`` first: an unedited table is the same (immutable) object as last time.
+            changed = np.array([i >= len(before) or (table is not before[i] and table != before[i])
+                                for i, table in enumerate(tables)], dtype=bool)
+            stale = np.flatnonzero(changed[assignment] | (assignment != self._valued_assignment))
+        if len(stale):
+            keys = assignment[stale]
+            order = np.argsort(keys, kind="stable")
+            ordered = keys[order]
+            bounds = np.concatenate([[0], np.flatnonzero(np.diff(ordered)) + 1, [len(order)]])
+            for start, end in zip(bounds[:-1], bounds[1:]):
+                parcels = stale[order[start:end]]
+                table = tables[int(ordered[start])]
+                if table is None:
+                    self.land_values[parcels] = np.nan
+                else:
+                    units = self.dataset.unit_values(table.unit)[parcels]
+                    self.land_values[parcels] = evaluate(table, units, self.dataset.characteristic, parcels)
+        self._valued_assignment = assignment.copy()
+        self._valued_tables = tables
 
     def set_land_table(self, neighborhood: int, table: LandTable | None, origin: dict | None = None) -> bool:
         previous = self.neighborhoods.neighborhoods[neighborhood].table

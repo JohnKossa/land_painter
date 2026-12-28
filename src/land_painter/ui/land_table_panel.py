@@ -274,9 +274,8 @@ class ConditionPicker(QWidget):
     def match_count(self) -> int:
         if not self.fields:
             return 0
-        condition = self.condition_value()
-        data = self._session.dataset.characteristic(condition.field)[self._parcels]
-        return int(condition.mask(data).sum())
+        mask = Filter.of(self.condition_value()).mask(self._parcels, self._session.dataset.characteristic)
+        return int(mask.sum())
 
     def set_field(self, key: str) -> None:
         """Select a field by its characteristic key (leaving the condition for the user to fill in)."""
@@ -1158,7 +1157,9 @@ class LandTablePanel(QWidget):
 
     def show_neighborhood(self, index: int) -> None:
         """Switch to a neighborhood, offering to apply unapplied edits first."""
-        if index != self.neighborhood and self.dirty and self.isVisible():
+        # The neighborhood shown may be gone (its creation undone): then there is no draft to keep.
+        gone = self.neighborhood >= len(self.session.neighborhoods.neighborhoods)
+        if index != self.neighborhood and not gone and self.dirty and self.isVisible():
             name = self.session.neighborhoods.neighborhoods[self.neighborhood].name
             answer = QMessageBox.question(self, "Unapplied changes", f"Apply your land table changes to {name}?",
                                           QMessageBox.StandardButton.Apply | QMessageBox.StandardButton.Discard)

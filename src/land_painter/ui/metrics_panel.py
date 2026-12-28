@@ -72,7 +72,9 @@ def autocorrelation_html(a: Autocorrelation) -> str:
     return f"{span(f'r {a.rho:.2f}', BAD if significant else GOOD)}, p-value {a.p_value:.3f} — {gloss}"
 
 
-def spatial_html(test: SpatialTest | None) -> str:
+def spatial_html(test: SpatialTest | None, pending: bool = False) -> str:
+    if pending:
+        return span("Working it out…", MUTED)
     if test is None or test.n_sales < 3:
         return UNDEFINED + " (needs 3+ vacant sales with a land value)"
     main = test.all_pairs
@@ -235,7 +237,14 @@ class MetricsPanel(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
 
-    def show_metrics(self, name: str, m: Metrics, table_unit: str | None, spatial: SpatialTest | None = None) -> None:
+    def show_spatial(self, test: SpatialTest | None, pending: bool = False) -> None:
+        """The clustering test on its own: it can arrive after the rest (see ``show_metrics``)."""
+        self.spatial.setText(spatial_html(test, pending))
+
+    def show_metrics(self, name: str, m: Metrics, table_unit: str | None, spatial: SpatialTest | None = None,
+                     spatial_pending: bool = False) -> None:
+        """``spatial_pending``: the clustering test is still being worked out, and will be
+        filled in with ``show_spatial``."""
         self.title.setText(name)
         self.scope.setText(f"{m.n_parcels:,} parcels directly in this neighborhood · {m.n_vacant:,} vacant and "
                            f"{m.n_improved:,} improved sales (excluding disqualified)")
@@ -265,7 +274,7 @@ class MetricsPanel(QWidget):
                                     f"{m.over_price_checked:,} sales")
         else:
             self.over_price.setText(UNDEFINED + " (no valued sales)")
-        self.spatial.setText(spatial_html(spatial))
+        self.show_spatial(spatial, spatial_pending)
         self._show_roll(m)
 
         self.evidence.setRowCount(len(m.evidence))

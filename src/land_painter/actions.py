@@ -31,6 +31,9 @@ class Action:
     kind: ClassVar[str]
     label: ClassVar[str]  # shown in the Undo/Redo menu items
     changes_values: ClassVar[bool] = True  # whether land values must be recalculated afterwards
+    # Whether the neighborhoods themselves change (their parcels, names or tree). When they
+    # don't, as for a land table edit, the map and every list of neighborhoods stay as they are.
+    changes_neighborhoods: ClassVar[bool] = True
     # Who made the action, when it wasn't the user at the controls: {"actor", "client",
     # "rationale"} for an edit made by a connected AI model. The journal keeps it beside the
     # action's own params (see ``Journal``); it plays no part in applying or reverting.
@@ -169,6 +172,7 @@ class SetSaleFlags(Action):
     kind: ClassVar[str] = "set_sale_flags"
     label: ClassVar[str] = "Flag Sales"
     changes_values: ClassVar[bool] = False
+    changes_neighborhoods: ClassVar[bool] = False
 
     sales: np.ndarray  # sale row indices
     flag: int
@@ -248,6 +252,7 @@ class ConvertAdjustment(SplitNeighborhood):
 class SetLandTable(Action):
     kind: ClassVar[str] = "set_land_table"
     label: ClassVar[str] = "Edit Land Table"
+    changes_neighborhoods: ClassVar[bool] = False
 
     neighborhood: int
     table: LandTable | None
@@ -276,6 +281,7 @@ class ApplyTableToChildren(Action):
 
     kind: ClassVar[str] = "apply_table_to_children"
     label: ClassVar[str] = "Apply Land Table to Children"
+    changes_neighborhoods: ClassVar[bool] = False
 
     children: list[int]
     table: LandTable | None
@@ -314,6 +320,7 @@ class SetLandTables(Action):
 
     kind: ClassVar[str] = "set_land_tables"
     label: ClassVar[str] = "Edit Land Tables"
+    changes_neighborhoods: ClassVar[bool] = False
 
     neighborhoods: list[int]
     tables: list[LandTable | None]

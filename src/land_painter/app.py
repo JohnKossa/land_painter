@@ -35,7 +35,7 @@ from .ui.colors import ratio_colors
 from .ui.map_controller import MapController, versioned
 from .ui.sales_pane import COLOR_BY_RATIO
 from .ui.session_files import SessionFilesMixin
-from .ui.tasks import run_with_progress
+from .ui.tasks import LatestOnly, run_with_progress
 
 SALE_COLORS = {UNFLAGGED: (240, 240, 240, 255), KNOWN_GOOD: (152, 195, 121, 255), DISQUALIFIED: (224, 108, 117, 255)}
 
@@ -111,6 +111,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self.selected = ROOT
         self._detail_target: tuple[int, int] | None = None  # (parcel, sale) shown in the details panel; sale -1 if none
         self._sale_view_version = 0  # bumped when the shown set of sales changes (not on flag-only changes)
+        self._spatial_job = LatestOnly(self)  # the popup's clustering test, when it is too slow to wait for
 
         self.banner = QLabel()
         self.banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -526,24 +527,30 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         It depends on land values and sale flags, not on the selection, so it is
         refreshed on value/flag/assignment changes but not on a mere selection.
         """
-        from .metrics import compute
+        from .metrics import ratio_studies
         from .ui.metrics_panel import banner_html
 
         if not hasattr(self, "metrics_panel"):
             return
+        # Only the ratio study is shown, so not ``compute``: county-wide, its unit evidence,
+        # allocations and roll comparison cost twenty times the study itself.
         everything = np.ones(self.layer.n_parcels, dtype=bool)
-        self.banner.setText(banner_html(compute(self.session, everything).ratio))
+        self.banner.setText(banner_html(ratio_studies(self.session, everything)[0]))
 
     def _refresh_panel_metrics(self) -> None:
         """The selected neighborhood's metrics and spatial test, shown in the popup panel.
 
         Skipped while the popup is hidden (recomputed when it is shown, via
-        _popup_visibility), since the spatial permutation test is expensive and
-        runs on the UI thread. The popup is floating and hidden by default, so this
-        keeps every map click, flag and edit from paying for metrics nothing shows.
+        _popup_visibility), so that every map click, flag and edit doesn't pay for
+        metrics nothing shows: the popup is floating and hidden by default.
+
+        The spatial permutation test is the expensive part, a second or more for a
+        neighborhood with thousands of vacant sales. Where it isn't quick it is worked
+        out off the UI thread and filled in when it is ready, so that selecting such a
+        neighborhood or applying an edit to it doesn't wait on it.
         """
+        from . import spatial
         from .metrics import compute
-        from .spatial import residual_autocorrelation
 
         if not hasattr(self, "metrics_panel") or not self.popup_dock.isVisible():
             return
@@ -552,8 +559,15 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         unit = table.unit if table else None
         mask = model.assignment == self.selected
         metrics = compute(self.session, mask, unit)
-        spatial = residual_autocorrelation(self.session, mask)  # selected neighborhood only: not cheap county-wide
-        self.metrics_panel.show_metrics(model.neighborhoods[self.selected].name, metrics, unit, spatial)
+        prepared = spatial.prepare(self.session, mask)  # selected neighborhood only: not cheap county-wide
+        self._spatial_job.cancel()  # an earlier test still under way is for what was shown before
+        test = prepared if isinstance(prepared, spatial.SpatialTest) else None
+        if test is None and prepared.quick:
+            test = spatial.run(prepared)
+        self.metrics_panel.show_metrics(model.neighborhoods[self.selected].name, metrics, unit, test,
+                                        spatial_pending=test is None)
+        if test is None:
+            self._spatial_job.start(lambda: spatial.run(prepared), self.metrics_panel.show_spatial)
 
     def _popup_visibility(self, visible: bool) -> None:
         if visible:
@@ -838,14 +852,25 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         return self.selected
 
     def undo(self) -> None:
-        if self.session.undo() is not None:
-            self._after_history_change()
+        action = self.session.undo()
+        if action is not None:
+            self._after_history_change(action)
 
     def redo(self) -> None:
-        if self.session.redo() is not None:
-            self._after_history_change()
+        action = self.session.redo()
+        if action is not None:
+            self._after_history_change(action)
 
-    def _after_history_change(self) -> None:
+    def _after_history_change(self, action) -> None:
+        """Refresh what the undone or redone ``action`` touches. Most of what is undone is
+        land table edits and sale flags, which leave the neighborhoods as they were: the map
+        need not fetch and recolor every parcel again, nor the lists of neighborhoods be rebuilt."""
+        if not action.changes_neighborhoods:
+            if action.changes_values:
+                self._values_changed()
+            else:
+                self._flags_changed()
+            return
         # The selected neighborhood may no longer exist after undo (or may be deleted after redo).
         model = self.session.neighborhoods
         if self.selected >= len(model.neighborhoods) or model.neighborhoods[self.selected].deleted:

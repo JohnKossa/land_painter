@@ -53,6 +53,8 @@ class Dataset:
     issues: list[Issue]
     _characteristics: dict[str, np.ndarray] = field(default_factory=dict, init=False, repr=False, compare=False)
     _float_columns: dict[str, np.ndarray] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _codes: dict[str, tuple[np.ndarray, dict[str, int]]] = field(default_factory=dict, init=False, repr=False,
+                                                                 compare=False)
     _ones: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
 
     def neighborhood_codes(self) -> pl.Series | None:
@@ -71,6 +73,7 @@ class Dataset:
         """
         self._characteristics.clear()
         self._float_columns.clear()
+        self._codes.clear()
         self._ones = None
 
     # --- Parcel columns ---------------------------------------------------------------
@@ -130,6 +133,31 @@ class Dataset:
                 array = np.array(as_text(values).to_list(), dtype=object)
             self._characteristics[key] = array
         return self._characteristics[key]
+
+    def coded(self, key: str) -> tuple[np.ndarray, dict[str, int]] | None:
+        """A text characteristic as integer codes: (a code for every parcel, −1 where missing;
+        the code of each distinct value). None for a numeric field (a continuous characteristic
+        or a unit of measure). Worked out once per field and cached.
+
+        This is what makes a value-list filter cheap (see ``land_table.Filter.mask``): matching
+        on the codes is an array lookup, where matching the text costs a comparison per parcel.
+        """
+        if key.startswith(UNIT_PREFIX):
+            return None
+        key = self.config.resolve_field(key)
+        if key not in self._codes:
+            values = self.characteristic(key)
+            if values.dtype != object:
+                return None
+            text = pl.Series(values, dtype=pl.String)
+            distinct = text.drop_nulls().unique(maintain_order=True)
+            numbers = pl.Series(np.arange(len(distinct), dtype=np.int32))
+            codes = np.full(len(values), -1, dtype=np.int32)
+            if len(distinct):
+                coded = text.replace_strict(distinct, numbers, default=None, return_dtype=pl.Int32)
+                codes = coded.fill_null(-1).to_numpy()
+            self._codes[key] = (codes, {value: i for i, value in enumerate(distinct.to_list())})
+        return self._codes[key]
 
     def _labeled_fields(self, kinds: tuple[str, ...]) -> list[tuple[str, str, str]]:
         """(key, label, kind) for each characteristic of one of ``kinds``, sorted by label."""
