@@ -131,6 +131,12 @@ Once Steps 1–3 are done, starting Land Painter is just:
   fast.
 - **No street map behind the parcels** — That's the optional background map (see above). The app
   is working fine; you just haven't set a Carto key.
+- **On a virtual machine or remote desktop** — These usually have no graphics card for the map to
+  use. Land Painter notices and switches to its *compatibility map* by itself (the status bar says
+  so). It looks and works the same; zooming is a little less smooth. If the map is blank or wrong
+  anyway, choose **View > Map Renderer > Compatibility**, and send **View > Copy Map Diagnostics**
+  to whoever maintains Land Painter. IT can set it for everyone with
+  `setx LAND_PAINTER_MAP_RENDERER tiles` (or `gpu`, or `auto`).
 - **You opened the wrong folder** — Step 2's terminal must be in the folder that contains this
   `QUICKSTART.md`. Re-do Step 2 if `uv run land-painter` says it can't find the app.
 - **Still stuck?** — Copy the red error text from the terminal and send it to whoever maintains

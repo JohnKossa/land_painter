@@ -1,4 +1,6 @@
 'use strict';
+// The GPU map (deck.gl over WebGL 2). boot.js loads this when the GPU can draw the map,
+// and map2d.js when it cannot.
 // Rendering and input layer only: all computation happens in Python.
 // Geometry is fetched once from app://data; afterwards only the per-part
 // neighborhood array (Uint16) is re-fetched when assignments change.
@@ -44,17 +46,7 @@ const state = {
   pendingTimer: null, // {name, t0}: reported after the next render
 };
 
-const statusEl = document.getElementById('status');
-const setStatus = (text) => { statusEl.textContent = text; };
-
-// Data URLs are per map view (several windows can be open at once); see map/scheme.py.
-const DATA_URL = `app://data/${new URLSearchParams(location.search).get('view')}/`;
-
-async function fetchArray(name, Type) {
-  const response = await fetch(DATA_URL + name);
-  if (!response.ok) throw new Error(`fetch ${name}: ${response.status}`);
-  return new Type(await response.arrayBuffer());
-}
+const {DATA_URL, fetchArray, setStatus} = LP;
 
 function buildColors() {
   const {starts, partNbhd, palette, selected, focus} = state;
@@ -162,6 +154,7 @@ function onAfterRender() {
   state.pendingTimer = null;
   // Wait one more frame so the GPU has actually presented the result.
   requestAnimationFrame(() => {
+    if (timer.name === 'first_render') LP.rendered = true;
     state.bridge.reportTiming(timer.name, performance.now() - timer.t0);
     if (timer.name === 'first_render' && state.afterFirstRender) {
       const next = state.afterFirstRender;
@@ -172,6 +165,7 @@ function onAfterRender() {
 }
 
 async function onAssignmentChanged(version, paletteJson) {
+  if (!state.deck) return;  // still loading: the first fetch gets the current assignment
   const t0 = performance.now();
   state.palette = JSON.parse(paletteJson);
   state.partNbhd = await fetchArray(`assignment?v=${version}`, Uint16Array);
@@ -196,11 +190,13 @@ async function onSalesChanged(version) {
 }
 
 function onHighlightRings(rangesJson) {
+  if (!state.deck) return;
   state.highlight = JSON.parse(rangesJson).map(([s, e]) => ({path: state.positions.subarray(s * 2, e * 2)}));
   render();
 }
 
 function onFlyTo(longitude, latitude, zoom) {
+  if (!state.deck) return;
   state.deck.setProps({initialViewState: {
     longitude, latitude, zoom, pitch: 0, bearing: 0,
     transitionDuration: 700, transitionInterpolator: new FlyToInterpolator(),
@@ -225,95 +221,9 @@ function onFitBounds(minLng, minLat, maxLng, maxLat) {
 
 function onSelectionChanged(index) {
   state.selected = index;
+  if (!state.deck) return;
   startTimer('select');
   recolor();
-}
-
-// --- Lasso: shift + drag ----------------------------------------------------
-
-function setupLasso(container) {
-  const canvas = document.getElementById('lasso');
-  const ctx = canvas.getContext('2d');
-  let points = null;
-  let pointerId = null;
-  let mode = 'create';  // shift+drag creates a sub-neighborhood; ctrl+shift+drag reassigns
-  const styles = {
-    create: {fill: 'rgba(255, 220, 60, 0.15)', stroke: 'rgba(255, 220, 60, 0.9)'},
-    reassign: {fill: 'rgba(80, 200, 255, 0.15)', stroke: 'rgba(80, 200, 255, 0.95)'},
-  };
-
-  const resize = () => { canvas.width = container.clientWidth; canvas.height = container.clientHeight; };
-  window.addEventListener('resize', resize);
-  resize();
-
-  const draw = () => {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!points || points.length < 2) return;
-    ctx.beginPath();
-    ctx.moveTo(points[0][0], points[0][1]);
-    for (const [x, y] of points) ctx.lineTo(x, y);
-    ctx.closePath();
-    ctx.fillStyle = styles[mode].fill;
-    ctx.strokeStyle = styles[mode].stroke;
-    ctx.lineWidth = 2;
-    ctx.fill();
-    ctx.stroke();
-  };
-
-  // Abandon an in-progress drag without committing (Escape, right-click, or an
-  // OS pointer interruption). Releasing capture that was already released is a
-  // no-op worth guarding, so it is wrapped.
-  const cancel = () => {
-    if (!points) return;
-    points = null;
-    if (pointerId !== null) {
-      try { container.releasePointerCapture(pointerId); } catch (e) { /* already released */ }
-      pointerId = null;
-    }
-    draw();  // points is null now, so this clears the overlay
-  };
-
-  // Capture phase so deck.gl never sees shift-drags (it would pan the map).
-  container.addEventListener('pointerdown', (e) => {
-    if (!e.shiftKey || e.button !== 0) return;
-    e.stopPropagation();
-    container.setPointerCapture(e.pointerId);
-    pointerId = e.pointerId;
-    mode = e.ctrlKey ? 'reassign' : 'create';
-    points = [[e.offsetX, e.offsetY]];
-  }, true);
-  container.addEventListener('pointermove', (e) => {
-    if (!points) return;
-    e.stopPropagation();
-    points.push([e.offsetX, e.offsetY]);
-    draw();
-  }, true);
-  container.addEventListener('pointerup', (e) => {
-    if (!points) return;
-    e.stopPropagation();
-    const screen = points;
-    points = null;
-    pointerId = null;  // capture is released automatically on pointerup
-    draw();
-    if (screen.length < 3) return;
-    const viewport = state.deck.getViewports()[0];
-    const lngLat = screen.map((p) => viewport.unproject(p));
-    startTimer('lasso');
-    state.bridge.lasso(JSON.stringify(lngLat), mode);
-  }, true);
-
-  container.addEventListener('pointercancel', cancel, true);
-  // Right-click during a drag cancels it instead of opening a context menu.
-  container.addEventListener('contextmenu', (e) => {
-    if (!points) return;
-    e.preventDefault();
-    e.stopPropagation();
-    cancel();
-  }, true);
-  // Escape anywhere cancels a drag in progress.
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && points) { e.stopPropagation(); cancel(); }
-  });
 }
 
 // --- Startup -----------------------------------------------------------------
@@ -322,12 +232,14 @@ async function loadData() {
   const t0 = performance.now();
   const meta = await (await fetch(DATA_URL + 'meta')).json();
   state.basemap = meta.basemap || [];
-  const [positions, starts, ringStarts, indices, partNbhd] = await Promise.all([
+  const [positions, starts, ringStarts, indices, partNbhd, focus] = await Promise.all([
     fetchArray('positions', Float64Array),
     fetchArray('starts', Uint32Array),
     fetchArray('rings', Uint32Array),
     fetchArray('indices', Uint32Array),
     fetchArray('assignment?v=0', Uint16Array),
+    // What the map was showing, when this page replaces an earlier one (see map_controller.py).
+    meta.focus ? fetchArray(`focus?v=${meta.focus}`, Uint8Array) : null,
   ]);
   state.bridge.reportTiming('fetch', performance.now() - t0);
 
@@ -337,6 +249,9 @@ async function loadData() {
   state.positions = positions;
   state.partNbhd = partNbhd;
   state.palette = meta.palette;
+  state.selected = state.selected || meta.selected || 0;  // a selection made while loading wins
+  state.focus = focus && focus.length ? focus : null;
+  state.highlight = (meta.highlight || []).map(([s, e]) => ({path: positions.subarray(s * 2, e * 2)}));
   // Triangles come precomputed (holes included), so deck.gl skips tessellation.
   state.fillData = {
     length: nParts,
@@ -374,9 +289,18 @@ async function loadData() {
       if (crossed) render();
     },
     onAfterRender,
-    onError: (error) => state.bridge.log(`deck error: ${error}`),
+    onError: (error) => {
+      state.bridge.log(`deck error: ${error}`);
+      // Before anything has been drawn, an error means the GPU cannot draw this map.
+      if (!LP.rendered) LP.fail((error && error.message) || String(error));
+    },
   });
-  setupLasso(container);
+  // The GPU can be taken away later too (a remote desktop session connecting does it).
+  // deck.gl does not recover from that, so Python restarts the map on tiles.
+  container.addEventListener('webglcontextlost', () => LP.fail('the GPU stopped drawing (WebGL context lost)'), true);
+  setupLasso(container,
+    (point) => state.deck.getViewports()[0].unproject(point),
+    (lngLat, mode) => { startTimer('lasso'); state.bridge.lasso(JSON.stringify(lngLat), mode); });
 
   startTimer('first_render', t0);
   recolor();
@@ -386,10 +310,8 @@ async function loadData() {
             + `Esc / right-click: cancel drag`);
 }
 
-window.addEventListener('error', (e) => state.bridge && state.bridge.log(`js error: ${e.message}`));
-
-new QWebChannel(qt.webChannelTransport, (channel) => {
-  state.bridge = channel.objects.bridge;
+window.startMap = async function () {
+  state.bridge = LP.bridge;
   state.bridge.assignmentChanged.connect(onAssignmentChanged);
   state.bridge.selectionChanged.connect(onSelectionChanged);
   state.bridge.salesChanged.connect((v) => { if (state.deck) onSalesChanged(v); });
@@ -397,9 +319,5 @@ new QWebChannel(qt.webChannelTransport, (channel) => {
   state.bridge.flyTo.connect(onFlyTo);
   state.bridge.focusChanged.connect((v) => { if (state.deck) onFocusChanged(v); });
   state.bridge.fitBounds.connect((a, b, c, d) => { if (state.deck) onFitBounds(a, b, c, d); });
-  state.bridge.jsReady();
-  loadData().catch((error) => {
-    setStatus(`Failed to load: ${error}`);
-    state.bridge.log(`load failed: ${error && error.stack || error}`);
-  });
-});
+  await loadData();
+};

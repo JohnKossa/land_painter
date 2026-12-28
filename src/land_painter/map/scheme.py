@@ -1,8 +1,10 @@
 """The ``app://`` URL scheme: serves bundled map assets and binary data buffers.
 
-``app://map/<path>`` serves files from the assets directory. ``app://data/<name>``
+``app://map/<path>`` serves files from the assets directory. ``app://data/<view>/<name>``
 serves bytes from registered providers, which is how bulk geometry and per-part
 attributes reach the map without going through QWebChannel's JSON encoding.
+``app://data/<view>/tile/<level>/<x>/<y>`` serves the parcel tiles of the map that needs no
+GPU (see ``tiles.py``); those are drawn off the UI thread and answered when ready.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import mimetypes
 from collections.abc import Callable
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice
 from PySide6.QtWebEngineCore import (
     QWebEngineUrlRequestJob,
@@ -42,6 +45,7 @@ class ViewData:
     def __init__(self, view: str):
         self.view = view
         self._data: dict[str, Callable[[], bytes]] = {}
+        self.tiles = None  # a tiles.TileServer, once the view's parcels are known
 
     def provide(self, name: str, provider: Callable[[], bytes]) -> None:
         self._data[name] = provider
@@ -71,16 +75,43 @@ class AppSchemeHandler(QWebEngineUrlSchemeHandler):
         elif host == "data":
             view, _, name = path.partition("/")
             data = self._views.get(view)
+            if data is not None and data.tiles is not None and name.startswith("tile/"):
+                self._tile(job, data.tiles, name)
+                return
             if data is not None and name in data._data:
                 result = (data._data[name](), "application/octet-stream")
         if result is None:
             job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
             return
-        body, mime = result
+        self._send(job, *result)
+
+    @staticmethod
+    def _send(job: QWebEngineUrlRequestJob, body: bytes, mime: str) -> None:
         buffer = QBuffer(job)
         buffer.setData(QByteArray(body))
         buffer.open(QIODevice.OpenModeFlag.ReadOnly)
         job.reply(mime.encode(), buffer)
+
+    def _tile(self, job: QWebEngineUrlRequestJob, tiles, name: str) -> None:
+        try:
+            level, x, y = (int(part) for part in name.split("/")[1:])
+        except ValueError:
+            job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
+            return
+
+        # The page drops requests for tiles it has scrolled past, which deletes the job.
+        def wanted() -> bool:
+            return shiboken6.isValid(job)
+
+        def reply(body: bytes | None) -> None:
+            if not wanted():
+                return
+            if body is None:
+                job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
+            else:
+                self._send(job, body, "application/octet-stream")
+
+        tiles.request((level, x, y), reply, wanted)
 
     def _asset(self, path: str) -> tuple[bytes, str] | None:
         if path == "qwebchannel.js":

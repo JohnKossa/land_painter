@@ -7,6 +7,10 @@ JSON/byte packing, and ``bridge.*.emit`` calls. The window calls intent methods
 Static parcel geometry is served once; everything else updates attributes. Sale
 points and colours depend on the sales pane, so the window supplies those
 producers via ``provide_sales`` rather than this class reaching into the UI.
+
+The page can be restarted at any time (the map falls back to parcel tiles when the GPU
+cannot draw it, and the user can switch renderers), so what it shows beyond the data —
+the selection, the focus, the highlighted parcel — is kept here and handed over in ``meta``.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import numpy as np
 import shapely
 
 from ..map import MapView
+from ..map.tiles import TileRaster, TileServer
 from ..session import Session
 
 
@@ -49,6 +54,8 @@ class MapController:
         self._sales_version = 0
         self._focus_version = 0
         self._focus_parts = b""  # per-part focus mask (empty = no focus)
+        self._selected = 0
+        self._highlight = "[]"  # JSON list of [start, end) vertex ranges of the highlighted parcel
 
         handler = map_view.scheme_handler
         handler.provide("meta", self._meta)
@@ -58,6 +65,10 @@ class MapController:
         handler.provide("indices", lambda: self.layer.indices.tobytes())
         handler.provide("assignment", self._part_assignment)
         handler.provide("focus", lambda: self._focus_parts)
+        handler.provide("highlight", self._highlight_rings)
+        # Parcel tiles, for the map that needs no GPU. Nothing is drawn until the page asks.
+        self.tiles = handler.tiles = TileServer(TileRaster(self.layer), map_view)
+        map_view.destroyed.connect(lambda *_, tiles=self.tiles: tiles.stop())
 
     def provide_sales(self, points: Callable[[], bytes], colors: Callable[[], bytes]) -> None:
         """Register the sale-point producers (they depend on the sales pane)."""
@@ -72,7 +83,17 @@ class MapController:
             "bounds": self.layer.bounds,
             "palette": self.session.neighborhoods.palette(),
             "basemap": self._basemap_urls(),
+            # What the map is showing beyond the data, for a page that replaces an earlier one.
+            "selected": self._selected,
+            "focus": self._focus_version if self._focus_parts else 0,  # 0 = nothing focused
+            "highlight": json.loads(self._highlight),
         }).encode()
+
+    def _highlight_rings(self) -> bytes:
+        """The highlighted parcel's rings as JSON lists of [lng, lat, lng, lat, ...]: the tile
+        map has no copy of the parcel geometry to cut them from."""
+        xy = self.layer.positions
+        return json.dumps([xy[2 * start:2 * end].tolist() for start, end in json.loads(self._highlight)]).encode()
 
     def _part_assignment(self) -> bytes:
         return self.session.neighborhoods.assignment[self.layer.part_parcel].tobytes()
@@ -91,9 +112,11 @@ class MapController:
         self.map.bridge.salesChanged.emit(self._sales_version)
 
     def select(self, neighborhood: int) -> None:
+        self._selected = neighborhood
         self.map.bridge.selectionChanged.emit(neighborhood)
 
     def highlight_rings(self, rings_json: str) -> None:
+        self._highlight = rings_json
         self.map.bridge.highlightRings.emit(rings_json)
 
     def fly_to(self, longitude: float, latitude: float, zoom: float) -> None:

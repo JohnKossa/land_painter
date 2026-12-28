@@ -17,6 +17,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from .map import register_scheme
+from .map.renderer import apply_startup_flags
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     register_scheme()
+    apply_startup_flags()  # engine flags can only be given before the application exists
     app = QApplication(sys.argv[:1])
 
     from .app import new_session, open_session, show_window  # after QApplication exists

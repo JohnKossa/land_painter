@@ -28,6 +28,7 @@ from .data.dataset import build_dataset
 from .data.review import DataError
 from .data.sources import FILE_FILTER
 from .map import MapView
+from .map import renderer as map_renderer
 from .neighborhoods import ROOT
 from .sales import DISQUALIFIED, KNOWN_GOOD, UNFLAGGED, sale_land_ratios
 from .session import Session, SessionError, read_config, relocate_inputs
@@ -147,6 +148,9 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         bridge.lassoDrawn.connect(self.lasso)
         bridge.timingReported.connect(self.timing)
         self.timing.connect(self._show_timing)
+        self.map.rendererChanged.connect(self._map_renderer_changed)
+        self.map.problem.connect(self._map_problem)
+        self._build_map_renderer_menu()
 
         self._refresh_chrome()
         self._show_data_summary()
@@ -357,6 +361,56 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
         self.map_mode_overlay = MapModeOverlay(self.act_open_neighborhood, self.act_inspect_parcel)
         self.map_mode_overlay.attach(self.map)
+
+    def _build_map_renderer_menu(self) -> None:
+        """View > Map Renderer: how the map is drawn. Automatic uses the GPU where the map page
+        finds one that works and parcel tiles drawn in Python where it does not (most virtual
+        machines); the others force one way, for when Automatic guesses wrong."""
+        view = self._view_menu()
+        view.addSeparator()
+        menu = view.addMenu("Map Renderer")
+        group = self.map_renderer_group = QActionGroup(self)
+        current = map_renderer.MapSettings.load().renderer
+        for choice, text, tip in (
+                (map_renderer.AUTO, "&Automatic",
+                 "Use the GPU if it can draw the map, otherwise the compatibility map"),
+                (map_renderer.GPU, "&GPU", "Always draw the map with the GPU (WebGL)"),
+                (map_renderer.TILES, "&Compatibility (no GPU needed)",
+                 "Draw the map without the GPU: for virtual machines and remote desktops")):
+            act = QAction(text, self)
+            act.setCheckable(True)
+            act.setChecked(choice == current)
+            act.setToolTip(tip)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _checked, choice=choice: self._set_map_renderer(choice))
+            group.addAction(act)
+            menu.addAction(act)
+        forced = map_renderer.forced()
+        if forced is not None:  # set machine-wide: the menu would be overruled
+            menu.setEnabled(False)
+            menu.setTitle(f"Map Renderer (set to {forced} by {map_renderer.ENV})")
+        act = QAction("Copy Map &Diagnostics", self)
+        act.setStatusTip("Copy how the map is being drawn on this computer, to send to support")
+        act.triggered.connect(self._copy_map_diagnostics)
+        view.addAction(act)
+
+    def _set_map_renderer(self, choice: str) -> None:
+        # Choosing is also how to try the GPU again after Automatic gave up on it.
+        map_renderer.MapSettings(choice).save()
+        self.map.start()  # the page picks its state back up from the map controller
+
+    def _map_renderer_changed(self, name: str, reason: str) -> None:
+        if name == map_renderer.TILES and reason:
+            self.statusBar().showMessage(
+                f"Using the compatibility map: {reason}. To change this: View > Map Renderer", 30000)
+
+    def _map_problem(self, reason: str) -> None:
+        self.statusBar().showMessage(
+            f"The map could not be drawn: {reason}. View > Copy Map Diagnostics has details for support.")
+
+    def _copy_map_diagnostics(self) -> None:
+        QApplication.clipboard().setText(self.map.diagnostics())
+        self.statusBar().showMessage("Map diagnostics copied to the clipboard", 5000)
 
     def _click_mode(self) -> str:
         return "parcel" if self.act_inspect_parcel.isChecked() else "neighborhood"
