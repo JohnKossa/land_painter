@@ -78,6 +78,7 @@ from ..session import Session
 from .colors import AMBER, MUTED
 from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
+from .number_box import NumberBox
 from .rate_curve import TAIL, RateCurve
 
 MAX_BREAKPOINTS = 12
@@ -591,9 +592,8 @@ class AdjustmentDialog(QDialog):
         kind_group.addButton(self.add)
         kind_group.addButton(self.add_per)
         self.multiply.setChecked(True)
-        self.amount = QDoubleSpinBox()
+        self.amount = NumberBox()
         self.amount.setRange(-1e12, 1e12)
-        self.amount.setDecimals(4)
         self.amount.setValue(1.0)
         # Per-unit additions: which numeric field to count, and an optional threshold.
         self._numeric = dict(session.dataset.numeric_fields())
@@ -605,9 +605,8 @@ class AdjustmentDialog(QDialog):
         if not self._numeric:
             self.add_per.setToolTip("Needs a mapped unit of measure or a Continuous characteristic.")
         self.use_above = QCheckBox()
-        self.above = QDoubleSpinBox()
+        self.above = NumberBox()
         self.above.setRange(0, 1e12)
-        self.above.setDecimals(4)
         self.above.setEnabled(False)
         self.per_info = QLabel()
         self.per_info.setWordWrap(True)
@@ -969,36 +968,25 @@ def effect_text(adjustment: Adjustment, label_for) -> str:
     return text + (f" over {adjustment.above:g}" if adjustment.above else "")
 
 
-class AmountSpinBox(QDoubleSpinBox):
+class AmountSpinBox(NumberBox):
     """An adjustment amount edited in place in the adjustments table.
 
-    Multipliers step by 0.01; dollar amounts step adaptively (about a tenth of the
-    value's leading digit), so arrows nudge $10 and $25,000 alike. The mouse wheel
-    only acts once the box has focus, so scrolling the panel never changes an amount.
+    With no digit chosen, multipliers step by 0.01 and dollar amounts step adaptively (about
+    a tenth of the value's leading digit), so arrows nudge $10 and $25,000 alike.
     """
 
     focused = Signal()
 
     def __init__(self, adjustment: Adjustment, parent=None):
-        super().__init__(parent)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        super().__init__(parent=parent)
         self.setFrame(False)
         self.setRange(-1e12, 1e12)
-        self.setGroupSeparatorShown(True)
         self.setAlignment(Qt.AlignmentFlag.AlignRight)
         if adjustment.kind == MULTIPLY:
-            self.setDecimals(4)
             self.setSingleStep(0.01)
         else:
-            self.setDecimals(2)
             self.setStepType(QAbstractSpinBox.StepType.AdaptiveDecimalStepType)
         self.setValue(adjustment.amount)
-
-    def wheelEvent(self, event) -> None:
-        if self.hasFocus():
-            super().wheelEvent(event)
-        else:
-            event.ignore()  # let the table / panel scroll instead
 
     def focusInEvent(self, event) -> None:
         super().focusInEvent(event)
@@ -1036,11 +1024,9 @@ class LandTablePanel(QWidget):
         self.unit = QComboBox()
         for name in session.dataset.unit_names():
             self.unit.addItem(name)
-        self.rate = QDoubleSpinBox()
+        self.rate = NumberBox("$ ")
         self.rate.setRange(0, 1e12)
-        self.rate.setDecimals(4)
-        self.rate.setPrefix("$ ")
-        self.rate.setGroupSeparatorShown(True)
+        self.rate.setToolTip("Up and Down change the digit beside the cursor; the draft below follows as you go.")
         self.per_unit = QLabel()
         rate_row = QHBoxLayout()
         rate_row.addWidget(self.rate, 1)
@@ -1135,9 +1121,9 @@ class LandTablePanel(QWidget):
         layout.addWidget(self.children_button)
 
         self.unit.currentIndexChanged.connect(self._edited)
-        self.rate.valueChanged.connect(self._edited)
+        self.rate.valueChanged.connect(self._rate_edited)
         self.rate_model.currentIndexChanged.connect(self._model_changed)
-        # Inline amount edits update the draft at once but recompute the (costly) preview
+        # Rate and inline amount edits update the draft at once but recompute the (costly) preview
         # only once the value settles, so holding an arrow key stays responsive.
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -1274,10 +1260,22 @@ class LandTablePanel(QWidget):
     def _edited(self) -> None:
         if self.draft is None:
             return
-        rate = self.draft.rate if isinstance(self.draft.rate, MarginalRate) else FlatRate(self.rate.value())
-        self.draft = LandTable(self.unit.currentText(), rate, self.draft.adjustments)
+        self.draft = LandTable(self.unit.currentText(), self.draft.rate, self.draft.adjustments)
         self._show_rate()  # the unit decides which rate models are on offer, and the figure's size axis
         self._update_state()
+
+    def _rate_edited(self, value: float) -> None:
+        """The flat rate is being typed or stepped: the draft follows now, the preview after a pause."""
+        if self.draft is None or isinstance(self.draft.rate, MarginalRate):
+            return
+        self.draft = LandTable(self.draft.unit, FlatRate(value), self.draft.adjustments)
+        self._preview_soon()
+
+    def _preview_soon(self) -> None:
+        self.apply_button.setEnabled(self.dirty)
+        self.revert_button.setEnabled(self.dirty)
+        self.children_button.setEnabled(not self.dirty)
+        self._preview_timer.start()
 
     # --- Marginal rate table -------------------------------------------------------------------
 
@@ -1305,13 +1303,11 @@ class LandTablePanel(QWidget):
             top.addWidget(box)
 
         self.point_label = QLabel()
-        self.point_size, self.point_value, self.point_rate = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
-        for spin, decimals, prefix in ((self.point_size, 2, ""), (self.point_value, 2, "$ "),
-                                       (self.point_rate, 4, "$ ")):
+        self.point_size = NumberBox(decimals=2)
+        self.point_value = NumberBox("$ ", decimals=2)
+        self.point_rate = NumberBox("$ ")
+        for spin in (self.point_size, self.point_value, self.point_rate):
             spin.setRange(0, 1e12)
-            spin.setDecimals(decimals)
-            spin.setPrefix(prefix)
-            spin.setGroupSeparatorShown(True)
             spin.setKeyboardTracking(False)  # a value takes effect when it is finished, not per keystroke
             spin.setMinimumWidth(72)  # three in a row must not widen the panel
         self.point_size.setToolTip("The breakpoint's size")
@@ -1322,12 +1318,10 @@ class LandTablePanel(QWidget):
             point.addWidget(QLabel(text))
             point.addWidget(spin, 1)
 
-        self.scale = QDoubleSpinBox()
+        self.scale = NumberBox("× ")
         self.scale.setRange(0.01, 100)
-        self.scale.setDecimals(4)
         self.scale.setSingleStep(0.01)
         self.scale.setValue(1.0)
-        self.scale.setPrefix("× ")
         self.scale_button = QPushButton("Scale all rates")
         self.scale_button.setToolTip("Multiply every rate and the intercept by this factor: the same shape at "
                                      "another level.")
@@ -1413,10 +1407,7 @@ class LandTablePanel(QWidget):
         self.draft = LandTable(self.draft.unit, self.curve.rate(), self.draft.adjustments)
         self._show_point(self.curve.selected)
         self._describe_curve()
-        self.apply_button.setEnabled(self.dirty)
-        self.revert_button.setEnabled(self.dirty)
-        self.children_button.setEnabled(not self.dirty)
-        self._preview_timer.start()
+        self._preview_soon()
 
     def _breakpoints_changed(self, count: int) -> None:
         rate = self.draft.rate
@@ -1530,10 +1521,7 @@ class LandTablePanel(QWidget):
         adjustments = list(self.draft.adjustments)
         adjustments[row] = replace(adjustments[row], amount=value)
         self.draft = LandTable(self.draft.unit, self.draft.rate, tuple(adjustments))
-        self.apply_button.setEnabled(self.dirty)
-        self.revert_button.setEnabled(self.dirty)
-        self.children_button.setEnabled(not self.dirty)
-        self._preview_timer.start()
+        self._preview_soon()
 
     def _set_adjustments(self, adjustments: list[Adjustment]) -> None:
         self.draft = LandTable(self.draft.unit, self.draft.rate, tuple(adjustments))
