@@ -2,6 +2,9 @@
 
 Panels import the semantic names (``GOOD``/``BAD``/``MUTED``) or the raw palette
 (``GREEN``/``AMBER``/``RED``/``GREY``) rather than re-declaring hex codes.
+
+These are the shades for a dark background. Text drawn in one goes through :func:`themed`
+(or :func:`span`, which does so), which swaps in a darker shade under a light theme.
 """
 
 from __future__ import annotations
@@ -9,6 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QApplication
+
+from .. import format as formats
 
 # Raw palette
 GREEN = "#98c379"
@@ -16,11 +23,33 @@ AMBER = "#e5c07b"
 RED = "#e06c75"
 GREY = "#cccccc"
 MUTED = "#888"
+CAPTION = "#aaaaaa"  # labels drawn in a chart
 
 # Semantic roles
 GOOD = GREEN   # within target / known-good / info
 BAD = AMBER    # outside target / warning
 ERROR = RED    # error / disqualified
+
+# The same colours for text on a light background: each at least 4.5:1 on #f0f0f0
+ON_LIGHT = {GREEN: "#3a7320", AMBER: "#8f5a00", RED: "#b3262f", GREY: "#555555", MUTED: "#666666",
+            CAPTION: "#666666"}
+
+
+def is_dark() -> bool:
+    """Whether the app is drawn light on dark (as the system theme decides)."""
+    if QApplication.instance() is None:
+        return True
+    return QApplication.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def themed(color: str) -> str:
+    """``color`` (one of the palette above) in the shade that reads on the current theme."""
+    return color if is_dark() else ON_LIGHT.get(color, color)
+
+
+def span(text: str, color: str) -> str:
+    """``text`` in a palette colour, as HTML, in the shade for the current theme."""
+    return formats.span(text, themed(color))
 
 
 # --- Sale-ratio overlay -----------------------------------------------------------------

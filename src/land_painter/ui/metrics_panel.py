@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..format import money, percent, span
+from .. import format as formats
+from ..format import money, percent
 from ..metrics import (
     CHD_MIN_PARCELS,
     CHD_TARGET,
@@ -29,7 +30,7 @@ from ..metrics import (
     in_target,
 )
 from ..spatial import PERMUTATIONS, SIGNIFICANCE, WINDOW_DAYS, Autocorrelation, K, SpatialTest
-from .colors import BAD, GOOD, MUTED
+from .colors import BAD, GOOD, MUTED, span, themed
 from .section import Section, SectionStack
 
 UNDEFINED = "Undefined"
@@ -95,9 +96,10 @@ def clustering_summary(test: SpatialTest | None) -> str:
     return "" if rho is None else f"clustering r {rho:.2f}"
 
 
-def ratio_html(study: RatioStudy) -> str:
-    return (f"Median {colored('median', study.median, 3)} · COD {colored('cod', study.cod, 1)} · "
-            f"PRD {colored('prd', study.prd, 3)} · PRB {colored('prb', study.prb, 3)}")
+def ratio_html(study: RatioStudy, tint=span) -> str:
+    """The four statistics in a line. ``tint`` colours a text: ``span`` follows the theme."""
+    return " · ".join(f"{label} {tint(fmt(getattr(study, stat), digits), stat_color(stat, getattr(study, stat)))}"
+                      for label, (stat, digits) in zip(RATIO_COLUMNS[2:], RATIO_STATS))
 
 
 def signed(value: float | None) -> str:
@@ -112,7 +114,8 @@ def roll_change_html(r: RollComparison) -> str:
 
 
 def banner_html(study: RatioStudy) -> str:
-    return f"Land ratio study, all vacant sales (n={study.n:,}):  " + ratio_html(study)
+    return f"Land ratio study, all vacant sales (n={study.n:,}):  " + ratio_html(
+        study, formats.span)  # the banner is dark under either theme, so not the themed one
 
 
 class MetricsPanel(QWidget):
@@ -136,7 +139,7 @@ class MetricsPanel(QWidget):
             "With roll land value mapped, the previous roll is studied on the same sales, so the two rows compare "
             "head to head. Sales count only where that source has a land value.")
         self.ratio_note = QLabel()
-        self.ratio_note.setStyleSheet(f"color: {MUTED}")
+        self.ratio_note.setStyleSheet(f"color: {themed(MUTED)}")
         r_layout = QVBoxLayout()
         r_layout.addWidget(self.ratio_table)
         r_layout.addWidget(self.ratio_note)
@@ -180,7 +183,7 @@ class MetricsPanel(QWidget):
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         note = QLabel("Share of total value that is land")
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
         form.addRow(note)
         form.addRow("From land table:", self.alloc_table)
         form.addRow("From vacant sales:", self.alloc_vacant)
@@ -307,7 +310,7 @@ class MetricsPanel(QWidget):
                                       fmt(e.vacant_spread, 1), improved, fmt(e.score, 1), coverage]):
                 self.evidence.setItem(r, c, QTableWidgetItem(text))
             if not e.covers:
-                self.evidence.item(r, COVERAGE_COLUMN).setForeground(QColor(BAD))
+                self.evidence.item(r, COVERAGE_COLUMN).setForeground(QColor(themed(BAD)))
         self.evidence.setColumnHidden(ROLL_COLUMN, m.roll is None)
         self.evidence_section.set_summary(f"Best unit: {m.best_unit or UNDEFINED}")
         w = m.weights
@@ -352,7 +355,7 @@ class MetricsPanel(QWidget):
                 if c > 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if stat is not None:
-                    item.setForeground(QColor(stat_color(stat, getattr(study, stat))))
+                    item.setForeground(QColor(themed(stat_color(stat, getattr(study, stat)))))
                 table.setItem(r, c, item)
         # Fit the rows exactly: no scrolling, no empty space
         height = table.horizontalHeader().height() + 2 * table.frameWidth()

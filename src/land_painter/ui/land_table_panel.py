@@ -74,7 +74,7 @@ from ..metrics import (
     residual_signal,
 )
 from ..session import Session
-from .colors import AMBER, MUTED
+from .colors import AMBER, MUTED, span, themed
 from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
 from .number_box import NumberBox
@@ -221,7 +221,7 @@ class ConditionPicker(QWidget):
         presets = QHBoxLayout()
         presets.setSpacing(3)
         snap_label = QLabel("Snap to:")
-        snap_label.setStyleSheet(f"color: {MUTED}")
+        snap_label.setStyleSheet(f"color: {themed(MUTED)}")
         presets.addWidget(snap_label)
         for p in PERCENTILE_PRESETS:
             button = QToolButton()
@@ -470,7 +470,7 @@ class FilterEditor(QWidget):
         box.setContentsMargins(8, 6, 8, 8)
         header = QHBoxLayout()
         picker.and_label = QLabel()
-        picker.and_label.setStyleSheet(f"color: {MUTED}; font-weight: bold")
+        picker.and_label.setStyleSheet(f"color: {themed(MUTED)}; font-weight: bold")
         header.addWidget(picker.and_label)
         header.addStretch()
         picker.remove_button = QToolButton()
@@ -531,7 +531,7 @@ class _CandidatesDialog(QDialog):
             f"improved sales are measured apart, and the list is sorted by the {sorted_by}. Watch the "
             "sale count (n), and note it measures each field on its own, ignoring overlap between them.")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
 
         self.table = QTableWidget(len(signals), 5)
         self.table.setHorizontalHeaderLabels(["Field", "Vacant", "Improved", "Where the effect is", "Sales (n)"])
@@ -633,7 +633,7 @@ class AdjustmentDialog(QDialog):
         self.guess.setEnabled(base_table is not None)
         self.guess_info = QLabel()
         self.guess_info.setWordWrap(True)
-        self.guess_info.setStyleSheet(f"color: {MUTED}")
+        self.guess_info.setStyleSheet(f"color: {themed(MUTED)}")
         # A figure for each market, each with its own Use button; nothing is filled in until one is chosen.
         self._guesses: dict[str, float | None] = {VACANT: None, IMPROVED: None}
         self.guess_labels: dict[str, QLabel] = {}
@@ -931,7 +931,7 @@ class SplitDialog(QDialog):
         intro.setWordWrap(True)
         note = QLabel(SNAPSHOT_NOTE)
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
 
         form = QFormLayout()
         form.addRow("Parcels where:", self.filters)
@@ -1083,7 +1083,7 @@ class LandTablePanel(QWidget):
             adj_buttons.addWidget(b)
         adj_buttons.addStretch()
         note = QLabel("Multipliers apply first, then additions")
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
         a_layout = QVBoxLayout()
         a_layout.addWidget(note)
         a_layout.addWidget(self.adjustments)
@@ -1104,7 +1104,7 @@ class LandTablePanel(QWidget):
         self.applied_summary.setWordWrap(True)
         self.draft_summary = QLabel()
         self.draft_summary.setWordWrap(True)
-        self.draft_summary.setStyleSheet("color: #e5c07b")
+        self.draft_summary.setStyleSheet(f"color: {themed(AMBER)}")
         s_layout = QFormLayout()
         s_layout.addRow("Applied:", self.applied_summary)
         s_layout.addRow("Draft:", self.draft_summary)
@@ -1374,7 +1374,7 @@ class LandTablePanel(QWidget):
         level.addWidget(self.fit_button)
         self.fit_note = QLabel()
         self.fit_note.setWordWrap(True)
-        self.fit_note.setStyleSheet(f"color: {MUTED}")
+        self.fit_note.setStyleSheet(f"color: {themed(MUTED)}")
         self.fit_note.hide()
 
         self.curve_note = QLabel()
@@ -1534,8 +1534,8 @@ class LandTablePanel(QWidget):
         text = curve_text(rate)
         rising = [edge for edge, low, high in zip(rate.breakpoints, rate.rates, rate.rates[1:]) if high > low]
         if rising:
-            text += "<br>" + f"<span style='color:{AMBER}'>The rate rises with size after " + \
-                ", ".join(f"{edge:,.0f}" for edge in rising) + ".</span>"
+            text += "<br>" + span("The rate rises with size after "
+                                  + ", ".join(f"{edge:,.0f}" for edge in rising) + ".", AMBER)
         self.curve_note.setText(text)
 
     def _amount_edited(self, row: int, value: float) -> None:

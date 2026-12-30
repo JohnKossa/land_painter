@@ -91,7 +91,7 @@ from ..data.review import (
 )
 from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect, read_columns
 from ..format import number
-from .colors import AMBER, GREEN, MUTED, RED
+from .colors import AMBER, GREEN, MUTED, RED, themed
 from .tasks import run_with_progress
 
 NONE_LABEL = "(none)"
@@ -151,7 +151,7 @@ def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kin
             table.setCellWidget(r, 6, category_combo(categories, p.config_key))
         note = QTableWidgetItem(p.review or "")
         if p.review:
-            note.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
+            note.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[WARNING]))))
         table.setItem(r, REVIEW_COLUMN, note)
     table.resizeColumnsToContents()
 
@@ -248,9 +248,9 @@ class AddUnitDialog(QDialog):
         self.columns.itemDoubleClicked.connect(lambda _: self._accept_if_ready())
         self.summary = QLabel("Choose the column that holds this unit's amount for each parcel.")
         self.summary.setWordWrap(True)
-        self.summary.setStyleSheet(f"color: {MUTED}")
+        self.summary.setStyleSheet(f"color: {themed(MUTED)}")
         self.problem = QLabel()
-        self.problem.setStyleSheet(f"color: {SEVERITY_COLORS[WARNING]}")
+        self.problem.setStyleSheet(f"color: {themed(SEVERITY_COLORS[WARNING])}")
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self._accept_if_ready)
         self.buttons.rejected.connect(self.reject)
@@ -359,7 +359,7 @@ class FilesPage(QWizardPage):
         open_session = QPushButton("Open an existing session instead…")
         open_session.clicked.connect(self._open_session)
         self.problem = QLabel()
-        self.problem.setStyleSheet(f"color: {SEVERITY_COLORS[WARNING]}")
+        self.problem.setStyleSheet(f"color: {themed(SEVERITY_COLORS[WARNING])}")
 
         buttons = QHBoxLayout()
         buttons.addWidget(add)
@@ -599,7 +599,7 @@ class ColumnsPage(QWizardPage):
                       "depreciated cost above, so it's only meaningful if that cost is location-free (cost "
                       "book only, no neighborhood or market factor).")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
         form.addRow(note)
         layout.addWidget(roll)
 
@@ -806,7 +806,7 @@ class ReviewPage(QWizardPage):
             issues.append(Issue(INFO, f"{n:,} neighborhoods will be imported."))
         for issue in sorted(issues, key=lambda i: (ERROR, WARNING, INFO).index(i.severity)):
             item = QListWidgetItem(f"{issue.severity.upper()}: {issue.message}")
-            item.setForeground(QBrush(QColor(SEVERITY_COLORS[issue.severity])))
+            item.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[issue.severity]))))
             self.issues.addItem(item)
         if not issues:
             self.issues.addItem("No problems found.")
@@ -857,7 +857,7 @@ class ReviewPage(QWizardPage):
             for c, text in cells.items():
                 item = QTableWidgetItem(text)
                 if c in (4, 5, 6, 7, 8) and text not in ("", "0"):
-                    item.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
+                    item.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[WARNING]))))
                 self.fields.setItem(r, c, item)
             if field_id not in (SALE_DATE, SALE_VACANT, NEIGHBORHOOD) and stats.low_fence is not None:
                 self.fields.item(r, 8).setToolTip(f"Outside {number(stats.low_fence)} to {number(stats.high_fence)} "

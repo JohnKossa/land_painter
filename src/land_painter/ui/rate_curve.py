@@ -22,14 +22,13 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..land_table import MarginalRate
+from .colors import AMBER, CAPTION, themed
 
 TAIL = -1  # the handle at the right edge that sets the last rate
 
-_CURVE = QColor(229, 192, 123)  # the "draft" accent
 _VACANT = QColor(152, 195, 121, 200)
 _IMPROVED = QColor(97, 175, 239, 220)
 _AXIS = QColor(120, 125, 135)
-_LABEL = QColor(170, 170, 170)
 _STRIP = QColor(120, 125, 135, 160)
 _HANDLE_FILL = QColor(40, 44, 52)
 
@@ -283,7 +282,7 @@ class RateCurve(QWidget):
         font = painter.font()
         font.setPointSizeF(max(6.5, font.pointSizeF() - 1.5))
         painter.setFont(font)
-        painter.setPen(_LABEL)
+        painter.setPen(QColor(themed(CAPTION)))
         for value in _ticks(0, self._ymax):
             y = self.to_pixel(0, value).y()
             painter.drawText(QRectF(0, y - 8, _LEFT - 5, 16),
@@ -330,13 +329,13 @@ class RateCurve(QWidget):
             painter.drawEllipse(point, 3.0, 3.0)
         painter.setClipping(False)
 
-        painter.setPen(QPen(_CURVE, 2))
+        painter.setPen(QPen(QColor(themed(AMBER)), 2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPolyline(self._curve_polygon())
         for index, point in self._handles():
             chosen = index == self.selected
-            painter.setPen(QPen(_CURVE, 2))
-            painter.setBrush(_CURVE if chosen else _HANDLE_FILL)
+            painter.setPen(QPen(QColor(themed(AMBER)), 2))
+            painter.setBrush(QColor(themed(AMBER)) if chosen else _HANDLE_FILL)
             if index == TAIL:  # a diamond: it sets a rate, not a corner
                 r = 6.0
                 painter.drawPolygon(QPolygonF([QPointF(point.x(), point.y() - r), QPointF(point.x() + r, point.y()),
@@ -346,7 +345,7 @@ class RateCurve(QWidget):
 
         beyond = self.off_chart()
         if beyond:
-            painter.setPen(_LABEL)
+            painter.setPen(QColor(themed(CAPTION)))
             painter.drawText(plot.adjusted(0, 0, -4, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
                              f"{beyond:,} sale{'s' if beyond != 1 else ''} off the chart")
         painter.end()

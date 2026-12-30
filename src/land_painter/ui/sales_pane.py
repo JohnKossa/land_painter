@@ -42,9 +42,10 @@ from .colors import (
     RED,
     RatioOverlay,
     css_hex,
+    themed,
 )
 
-FLAG_COLORS = {UNFLAGGED: QColor(GREY), KNOWN_GOOD: QColor(GREEN), DISQUALIFIED: QColor(RED)}
+FLAG_COLORS = {UNFLAGGED: GREY, KNOWN_GOOD: GREEN, DISQUALIFIED: RED}
 TYPE_VACANT, TYPE_IMPROVED, TYPE_ALL = "vacant", "improved", "all"
 FLAG_ANY = -1
 COLOR_BY_FLAG, COLOR_BY_RATIO, COLOR_BY_RATIO_REL = "flag", "ratio", "ratio_rel"
@@ -71,7 +72,7 @@ class RatioLegend(QWidget):
         self.over.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
         for label in (self.under, self.center, self.over, self.summary):
-            label.setStyleSheet(f"color: {MUTED};")
+            label.setStyleSheet(f"color: {themed(MUTED)};")
         labels = QHBoxLayout()
         labels.setContentsMargins(0, 0, 0, 0)
         labels.addWidget(self.under)
@@ -194,7 +195,7 @@ class SalesTableModel(QAbstractTableModel):
             return column.text(sale)
         if role == Qt.ItemDataRole.ForegroundRole:
             if index.column() == self.flag_column:
-                return QBrush(FLAG_COLORS[flag])
+                return QBrush(QColor(themed(FLAG_COLORS[flag])))
             if flag == DISQUALIFIED:
                 return QBrush(QColor("#808080"))
         if role == Qt.ItemDataRole.FontRole and flag == DISQUALIFIED and index.column() != self.flag_column:
@@ -289,7 +290,7 @@ class SalesPane(QWidget):
         self.legend = RatioLegend()
         self.legend.setVisible(False)
         self.shape_key = QLabel("On the map:  ● vacant   ■ improved   ▲ sale type unknown")
-        self.shape_key.setStyleSheet(f"color: {MUTED}; padding-left: 4px;")
+        self.shape_key.setStyleSheet(f"color: {themed(MUTED)}; padding-left: 4px;")
         self.shape_key.setToolTip("The shape of a sale's marker on the map shows its type; "
                                   "its colour shows its flag or land ratio")
         self.show_on_map.toggled.connect(self.shape_key.setVisible)
