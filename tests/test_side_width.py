@@ -33,6 +33,10 @@ def test_the_sales_filters_wrap_and_both_tabs_share_a_remembered_width(qapp, ses
     sales, wide = w.sales_pane, QBoxLayout.Direction.LeftToRight
     needed = max(sales.minimumWidth(), w.compare_pane.minimumWidth())
     assert needed < sales._one_row  # neither tab keeps the space as wide as the filters in one row
+    # Start well wider than the narrowest it can go, so there is room to drag it narrower.
+    # (The default width may already be that narrowest where the fonts are wide.)
+    w.resizeDocks([w.sales_dock], [needed + 200], Qt.Orientation.Horizontal)
+    settle(qapp)
     border = QPoint(w.sales_dock.geometry().left() - 3, 400)
     before, to = w.sales_dock.width(), border + QPoint(w.sales_dock.width() - needed, 0)
     QTest.mousePress(w, Qt.MouseButton.LeftButton, pos=border)

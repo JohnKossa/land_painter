@@ -105,6 +105,9 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
         self.banner = QLabel()
         self.banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Wraps rather than setting the map's minimum width: on one line its full text would
+        # decide how narrow the map can get, and so how wide the docked panels can be.
+        self.banner.setWordWrap(True)
         self.banner.setStyleSheet("padding: 4px; color: #ccc; background: #2b2d30;")
         self.banner.setToolTip("Highlighted when outside IAAO ranges: median 0.90–1.10, COD ≤ 25 (vacant land), "
                                "PRD 0.98–1.03, PRB −0.05–0.05")

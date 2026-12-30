@@ -83,7 +83,10 @@ def test_tables_make_room_for_a_scroll_bar_only_when_they_need_one(qapp, pane): 
     settle(qapp)
     assert table.horizontalScrollBar().maximum() > 0  # too wide for the narrow panel
     narrow = table.height()
-    pane.resize(3000, 900)
+    # Wide enough for the table to fit: the board shows at most two columns, so the table gets
+    # about half the pane. From its columns' width, since that depends on the font.
+    content = sum(table.columnWidth(c) for c in range(table.columnCount()))
+    pane.resize(max(3000, 2 * (content + 200)), 900)
     settle(qapp)
     assert table.horizontalScrollBar().maximum() == 0 and table.height() < narrow
     assert table.verticalScrollBar().maximum() == 0
