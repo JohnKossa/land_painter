@@ -68,6 +68,7 @@ def test_mainwindow_smoke(qapp, session):
     points, colors = produce["sale_points"](), produce["sale_colors"]()
     assert len(points) > 0 and len(points) % 24 == 0  # float64[3] per shown sale
     assert len(points) // 24 == len(colors) // 4       # one RGBA per shown sale
+    assert len(produce["sale_shapes"]()) == len(points) // 24  # one marker byte per shown sale
 
     # The always-visible banner is populated.
     assert w.banner.text()

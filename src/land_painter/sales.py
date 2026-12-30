@@ -17,6 +17,17 @@ import polars as pl
 UNFLAGGED, KNOWN_GOOD, DISQUALIFIED = 0, 1, 2
 FLAG_LABELS = {UNFLAGGED: "Unflagged", KNOWN_GOOD: "Known good", DISQUALIFIED: "Disqualified"}
 
+# The marker each sale is drawn with on the map, by sale type (the map's SALE_SHAPES agree).
+SHAPE_VACANT, SHAPE_IMPROVED, SHAPE_UNKNOWN = 0, 1, 2  # circle, square, triangle
+
+
+def sale_shapes(vacant: np.ndarray, type_known: np.ndarray) -> np.ndarray:
+    """Per-sale map marker (uint8): a circle for vacant, a square for improved, and a
+    triangle where the sale type is unknown."""
+    shapes = np.where(vacant, SHAPE_VACANT, SHAPE_IMPROVED).astype(np.uint8)
+    shapes[~type_known] = SHAPE_UNKNOWN
+    return shapes
+
 
 def sales_fingerprint(sales: pl.DataFrame | None) -> str:
     """Identifies the sales rows, so flags are never re-applied to different sales."""

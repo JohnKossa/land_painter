@@ -29,11 +29,11 @@ from .data.sources import FILE_FILTER
 from .map import MapView, basemap
 from .map import renderer as map_renderer
 from .neighborhoods import ROOT
-from .sales import DISQUALIFIED, KNOWN_GOOD, UNFLAGGED, sale_land_ratios
+from .sales import DISQUALIFIED, KNOWN_GOOD, UNFLAGGED, sale_land_ratios, sale_shapes
 from .session import Session, SessionError, read_config, relocate_inputs
 from .ui.colors import ratio_colors
 from .ui.map_controller import MapController, versioned
-from .ui.sales_pane import COLOR_BY_RATIO
+from .ui.sales_pane import COLOR_BY_RATIO, COLOR_BY_RATIO_REL
 from .ui.session_files import SessionFilesMixin
 from .ui.tasks import LatestOnly, run_with_progress
 
@@ -110,10 +110,11 @@ class MainWindow(SessionFilesMixin, QMainWindow):
                                "PRD 0.98–1.03, PRB −0.05–0.05")
         self.map = MapView()
         self.map_controller = MapController(self.map, session, _basemap_config)
-        # Sale points depend only on the shown set, so a flag-only change (which bumps
-        # colors) does not rebuild them; colors are cheap and always rebuilt.
+        # Sale points and shapes depend only on the shown set, so a flag-only change (which
+        # bumps colors) does not rebuild them; colors are cheap and always rebuilt.
         self.map_controller.provide_sales(
-            versioned(self._sale_points, lambda: self._sale_view_version), self._sale_colors)
+            versioned(self._sale_points, lambda: self._sale_view_version), self._sale_colors,
+            versioned(self._sale_shapes, lambda: self._sale_view_version))
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -837,16 +838,24 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         points[:, :2] = self._sale_xy[visible]
         return points.tobytes()
 
+    def _sale_shapes(self) -> bytes:
+        """One byte per shown sale: its marker (see sales.sale_shapes)."""
+        if self.sales_pane is None or not self.sales_pane.show_on_map.isChecked():
+            return b""
+        visible = self.sales_pane.visible_sales()
+        return sale_shapes(self._sale_vacant[visible], self._sale_type_known[visible]).tobytes()
+
     def _sale_colors(self) -> bytes:
         if self.sales_pane is None or not self.sales_pane.show_on_map.isChecked():
             return b""
         visible = self.sales_pane.visible_sales()
-        if self.sales_pane.color_mode() == COLOR_BY_RATIO:
+        mode = self.sales_pane.color_mode()
+        if mode in (COLOR_BY_RATIO, COLOR_BY_RATIO_REL):
             ratios = sale_land_ratios(self.session.land_values, self._sale_parcels, self._sale_price,
                                       self._sale_vacant, self._sale_type_known, self._sale_cost)
-            colors, center, n = ratio_colors(ratios[visible])
-            self.sales_pane.set_ratio_legend(center, n)
-            return colors
+            overlay = ratio_colors(ratios[visible], relative=mode == COLOR_BY_RATIO_REL)
+            self.sales_pane.set_ratio_legend(overlay)
+            return overlay.rgba
         lut = np.array([SALE_COLORS[f] for f in (UNFLAGGED, KNOWN_GOOD, DISQUALIFIED)], dtype=np.uint8)
         return lut[self.session.sale_flags[visible]].tobytes()
 

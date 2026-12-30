@@ -32,6 +32,26 @@ const LP = (() => {
       if (!response.ok) throw new Error(`fetch ${name}: ${response.status}`);
       return new Type(await response.arrayBuffer());
     },
+    // Sale markers, by the shape byte Python sends per sale (sales.py: SHAPE_*): a circle
+    // for vacant, a square for improved, a triangle for an unknown sale type. Sized to look
+    // about equally heavy. SALE_MARKER is the width, in CSS pixels, of the box any of them
+    // fits in, outline included.
+    SALE_SHAPES: ['circle', 'square', 'triangle'],
+    SALE_MARKER: 12,
+    // Adds marker ``shape`` centred on (x, y), in CSS pixels, to the current path.
+    saleShapePath(ctx, shape, x, y) {
+      if (shape === 1) {
+        ctx.rect(x - 3.5, y - 3.5, 7, 7);
+      } else if (shape === 2) {
+        ctx.moveTo(x, y - 5);
+        ctx.lineTo(x + 5, y + 4);
+        ctx.lineTo(x - 5, y + 4);
+        ctx.closePath();
+      } else {
+        ctx.moveTo(x + 4, y);
+        ctx.arc(x, y, 4, 0, 2 * Math.PI);
+      }
+    },
     fail(reason) {
       if (lp.failed) return;
       lp.failed = true;

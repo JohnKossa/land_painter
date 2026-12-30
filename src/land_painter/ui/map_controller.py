@@ -70,10 +70,13 @@ class MapController:
         self.tiles = handler.tiles = TileServer(TileRaster(self.layer), map_view)
         map_view.destroyed.connect(lambda *_, tiles=self.tiles: tiles.stop())
 
-    def provide_sales(self, points: Callable[[], bytes], colors: Callable[[], bytes]) -> None:
-        """Register the sale-point producers (they depend on the sales pane)."""
+    def provide_sales(self, points: Callable[[], bytes], colors: Callable[[], bytes],
+                      shapes: Callable[[], bytes]) -> None:
+        """Register the sale-point producers (they depend on the sales pane): float64 lng, lat, 0
+        per shown sale, RGBA bytes per sale, and a marker byte per sale (sales.sale_shapes)."""
         self.map.scheme_handler.provide("sale_points", points)
         self.map.scheme_handler.provide("sale_colors", colors)
+        self.map.scheme_handler.provide("sale_shapes", shapes)
 
     # --- Bulk-data producers (served over app://data) ----------------------------------
 

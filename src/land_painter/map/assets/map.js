@@ -5,7 +5,7 @@
 // Geometry is fetched once from app://data; afterwards only the per-part
 // neighborhood array (Uint16) is re-fetched when assignments change.
 
-const {Deck, MapView, SolidPolygonLayer, PathLayer, ScatterplotLayer, TileLayer, BitmapLayer,
+const {Deck, MapView, SolidPolygonLayer, PathLayer, IconLayer, TileLayer, BitmapLayer,
        WebMercatorViewport, FlyToInterpolator} = deck;
 
 const OUTLINE_MIN_ZOOM = 15;
@@ -29,6 +29,9 @@ const state = {
   outlineData: null,
   positions: null,    // Float64Array of all vertices (kept for highlight outlines)
   salesData: null,    // binary data for sale points, or null
+  salesRingData: null, // the same points without colours, for the markers' dark rings
+  salesShapes: null,  // Uint8Array, marker per sale (LP.SALE_SHAPES)
+  salesVersion: 0,
   basemap: null,      // {urls, maxZoom, attribution} from meta, or null for no basemap
   highlight: [],      // [{path}] outlines of the highlighted parcel
   partNbhd: null,     // Uint16Array, neighborhood index per part
@@ -127,17 +130,23 @@ function render() {
     }),
   );
   if (state.salesData) {
-    layers.push(new ScatterplotLayer({
-      id: 'sales',
-      data: state.salesData,
+    // Each marker is two icons from one atlas: a dark ring, and the sale's colour inside it.
+    const shapes = state.salesShapes;
+    const common = {
       pickable: true,
-      radiusUnits: 'pixels',
-      getRadius: 4,
-      stroked: true,
-      getLineColor: [20, 20, 20, 220],
-      lineWidthUnits: 'pixels',
-      getLineWidth: 1,
-    }));
+      iconAtlas: saleAtlas().canvas,
+      iconMapping: saleAtlas().mapping,
+      sizeUnits: 'pixels',
+      getSize: LP.SALE_MARKER,
+      updateTriggers: {getIcon: state.salesVersion},
+    };
+    layers.push(
+      // The ring's data has positions only, so its colour comes from SALE_RING.
+      new IconLayer({...common, id: 'sales-ring', data: state.salesRingData, getColor: SALE_RING,
+                     getIcon: (_, {index}) => `${LP.SALE_SHAPES[shapes[index]] || 'circle'}-ring`}),
+      new IconLayer({...common, id: 'sales', data: state.salesData,
+                     getIcon: (_, {index}) => LP.SALE_SHAPES[shapes[index]] || 'circle'}),
+    );
   }
   state.deck.setProps({layers});
 }
@@ -172,19 +181,60 @@ async function onAssignmentChanged(version, paletteJson) {
 }
 
 async function onSalesChanged(version) {
-  const [points, colors] = await Promise.all([
+  const [points, colors, shapes] = await Promise.all([
     fetchArray(`sale_points?v=${version}`, Float64Array),
     fetchArray(`sale_colors?v=${version}`, Uint8Array),
+    fetchArray(`sale_shapes?v=${version}`, Uint8Array),
   ]);
-  const length = points.length / 3;
+  const length = Math.min(points.length / 3, colors.length / 4, shapes.length);
+  state.salesShapes = shapes;
+  state.salesVersion++;
+  const position = {value: points, size: 3};
   state.salesData = length ? {
     length,
-    attributes: {
-      getPosition: {value: points, size: 3},
-      getFillColor: {value: colors, size: 4, normalized: true},
-    },
+    attributes: {getPosition: position, getColor: {value: colors, size: 4, normalized: true}},
   } : null;
+  state.salesRingData = length ? {length, attributes: {getPosition: position}} : null;
   render();
+}
+
+// The sale-marker icon atlas, drawn once: for each shape, its fill (white; the layer tints
+// it with the sale's colour) and a ring 1 px wide just outside it.
+const SALE_RING = [20, 20, 20, 220];
+const ATLAS_SCALE = 4;  // atlas pixels per CSS pixel, so markers stay crisp on any screen
+let atlas = null;
+
+function saleAtlas() {
+  if (atlas) return atlas;
+  const cell = LP.SALE_MARKER * ATLAS_SCALE, half = LP.SALE_MARKER / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = cell * LP.SALE_SHAPES.length * 2;
+  canvas.height = cell;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = ctx.strokeStyle = '#fff';
+  ctx.lineJoin = 'round';
+  const mapping = {};
+  LP.SALE_SHAPES.forEach((name, shape) => {
+    for (const ring of [false, true]) {
+      const x = cell * (shape * 2 + (ring ? 1 : 0));
+      ctx.setTransform(ATLAS_SCALE, 0, 0, ATLAS_SCALE, x, 0);
+      ctx.beginPath();
+      LP.saleShapePath(ctx, shape, half, half);
+      if (ring) {
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.globalCompositeOperation = 'destination-out';  // keep only the outer half
+        ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+      } else {
+        ctx.fill();
+      }
+      mapping[ring ? `${name}-ring` : name] = {x, y: 0, width: cell, height: cell,
+                                               anchorX: cell / 2, anchorY: cell / 2, mask: true};
+    }
+  });
+  atlas = {canvas, mapping};
+  return atlas;
 }
 
 function onHighlightRings(rangesJson) {
@@ -278,7 +328,7 @@ async function loadData() {
     getCursor: ({isHovering}) => (isHovering ? 'pointer' : 'grab'),
     onClick: (info) => {
       if (!info.layer || info.index < 0) return;
-      if (info.layer.id === 'sales') state.bridge.clickSale(info.index);
+      if (info.layer.id === 'sales' || info.layer.id === 'sales-ring') state.bridge.clickSale(info.index);
       else if (info.layer.id === 'parcels') state.bridge.clickPart(info.index);
     },
     onViewStateChange: ({viewState}) => {

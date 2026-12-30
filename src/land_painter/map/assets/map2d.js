@@ -28,9 +28,9 @@ const BACKGROUND = '#dfe3e6';
 const KEPT_TILES = 160;        // 256 kB of numbers each, plus a painted canvas
 const KEPT_BASEMAP = 300;
 const BASEMAP_SETTLE_MS = 200;  // the view must be still this long before basemap tiles are fetched
-const MANY_SALES = 4000;       // above this, sale points are drawn plainly and only when the map rests
+const MANY_SALES = 4000;       // above this, sale points are drawn only when the map rests
 const CLICK_SLOP = 4;          // a press that moves less than this many pixels is a click
-const SALE_RADIUS = 4;
+const SALE_RADIUS = 4;         // a click this close (plus 2 px) picks a sale; markers reach 6 px
 
 // Colors are written as one 32-bit number per pixel: red in the low byte (all supported
 // machines are little-endian).
@@ -63,7 +63,7 @@ const state = {
   selected: 0,
   colorVersion: 0,
   luts: null,
-  sales: null,                        // {n, x, y, style, styles}
+  sales: null,                        // {n, x, y, style, styles, shape, stamps, stampDpr}
   salesVersion: 0,
   salesLayer: null,                   // {canvas, view, version}: many sale points, drawn once per resting view
   salesTimer: 0,
@@ -349,28 +349,44 @@ function visibleSales(view, width, height) {
   return shown;
 }
 
-// Paint sale points for ``view`` in CSS pixels. Many points are drawn as plain squares,
-// which cost a fraction of what circles do.
+// A sale marker (LP.saleShapePath) in one colour, drawn once into a small canvas at the
+// screen's resolution and then stamped for every sale like it: far cheaper than building
+// and filling a path per sale. There are few colours (ratio colours come in steps), so
+// few stamps.
+function saleStamp(style, shape) {
+  const sales = state.sales, dpr = state.dpr;
+  if (sales.stampDpr !== dpr) { sales.stamps.clear(); sales.stampDpr = dpr; }
+  const key = style * LP.SALE_SHAPES.length + shape;
+  let stamp = sales.stamps.get(key);
+  if (!stamp) {
+    const size = LP.SALE_MARKER;
+    stamp = document.createElement('canvas');
+    stamp.width = stamp.height = Math.ceil(size * dpr);
+    const ctx = stamp.getContext('2d', IN_MEMORY);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.beginPath();
+    LP.saleShapePath(ctx, shape, size / 2, size / 2);
+    ctx.fillStyle = sales.styles[style];
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(20, 20, 20, 0.86)';
+    ctx.stroke();
+    sales.stamps.set(key, stamp);
+  }
+  return stamp;
+}
+
+// Paint sale points for ``view`` in CSS pixels (the context is scaled by the screen's dpr).
 function paintSales(ctx, view, shown) {
-  const sales = state.sales, scale = scaleOf(view.zoom);
-  const cx = state.width / 2, cy = state.height / 2;
-  const plain = shown.length > MANY_SALES;
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = 'rgba(20, 20, 20, 0.86)';
+  const sales = state.sales, scale = scaleOf(view.zoom), dpr = state.dpr;
+  const cx = state.width / 2, cy = state.height / 2, half = LP.SALE_MARKER / 2;
   for (const i of shown) {
-    const x = (sales.x[i] - view.x) * scale + cx, y = (sales.y[i] - view.y) * scale + cy;
-    if (plain) {
-      ctx.fillStyle = 'rgba(20, 20, 20, 0.86)';
-      ctx.fillRect(x - 3.5, y - 3.5, 7, 7);
-      ctx.fillStyle = sales.styles[sales.style[i]];
-      ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
-    } else {
-      ctx.fillStyle = sales.styles[sales.style[i]];
-      ctx.beginPath();
-      ctx.arc(x, y, SALE_RADIUS, 0, 2 * Math.PI);
-      ctx.fill();
-      ctx.stroke();
-    }
+    const stamp = saleStamp(sales.style[i], sales.shape[i]);
+    // Whole device pixels, so the stamps are copied rather than resampled (and blurred).
+    const x = Math.round(((sales.x[i] - view.x) * scale + cx - half) * dpr) / dpr;
+    const y = Math.round(((sales.y[i] - view.y) * scale + cy - half) * dpr) / dpr;
+    ctx.drawImage(stamp, x, y, stamp.width / dpr, stamp.height / dpr);
   }
 }
 
@@ -628,12 +644,15 @@ async function onFocusChanged(version) {
 
 async function onSalesChanged(version) {
   if (!state.ready) return;
-  const [points, colors] = await Promise.all([
+  const [points, colors, shapes] = await Promise.all([
     fetchArray(`sale_points?v=${version}`, Float64Array),
     fetchArray(`sale_colors?v=${version}`, Uint8Array),
+    fetchArray(`sale_shapes?v=${version}`, Uint8Array),
   ]);
-  const n = Math.min(points.length / 3, colors.length / 4);
-  const sales = {n, x: new Float64Array(n), y: new Float64Array(n), style: new Uint16Array(n), styles: []};
+  const n = Math.min(points.length / 3, colors.length / 4, shapes.length);
+  const sales = {n, x: new Float64Array(n), y: new Float64Array(n), style: new Uint32Array(n), styles: [],
+                 shape: shapes.subarray(0, n).map((s) => (s < LP.SALE_SHAPES.length ? s : 0)),
+                 stamps: new Map(), stampDpr: 0};
   const known = new Map();
   for (let i = 0; i < n; i++) {
     sales.x[i] = worldX(points[i * 3]);

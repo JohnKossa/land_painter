@@ -30,16 +30,30 @@ from PySide6.QtWidgets import (
 
 from ..format import money, number, ratio
 from ..sales import DISQUALIFIED, FLAG_LABELS, KNOWN_GOOD, UNFLAGGED
-from .colors import GREEN, GREY, MUTED, RATIO_MID, RATIO_OVER, RATIO_UNDER, RED, css_hex
+from .colors import (
+    GREEN,
+    GREY,
+    MUTED,
+    RATIO_MID,
+    RATIO_MIN_BOUND,
+    RATIO_OVER,
+    RATIO_SCALE_PERCENTILE,
+    RATIO_UNDER,
+    RED,
+    RatioOverlay,
+    css_hex,
+)
 
 FLAG_COLORS = {UNFLAGGED: QColor(GREY), KNOWN_GOOD: QColor(GREEN), DISQUALIFIED: QColor(RED)}
 TYPE_VACANT, TYPE_IMPROVED, TYPE_ALL = "vacant", "improved", "all"
 FLAG_ANY = -1
-COLOR_BY_FLAG, COLOR_BY_RATIO = "flag", "ratio"
+COLOR_BY_FLAG, COLOR_BY_RATIO, COLOR_BY_RATIO_REL = "flag", "ratio", "ratio_rel"
+RATIO_MODES = (COLOR_BY_RATIO, COLOR_BY_RATIO_REL)
 
 
 class RatioLegend(QWidget):
-    """Legend for the sale-ratio map overlay: a diverging bar and the current median."""
+    """Legend for the sale-ratio map overlay: a diverging bar centred on 1.00 with the
+    current bounds at its ends, and the median of the shown sales below."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,12 +63,14 @@ class RatioLegend(QWidget):
             "border: 1px solid #555; border-radius: 2px; "
             f"background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {css_hex(RATIO_UNDER)}, "
             f"stop:0.5 {css_hex(RATIO_MID)}, stop:1 {css_hex(RATIO_OVER)});")
-        self.under = QLabel("under-valued")
+        self.under = QLabel("…")
         self.center = QLabel("…")
-        self.over = QLabel("over-valued")
+        self.over = QLabel("…")
+        self.summary = QLabel("…")
         self.center.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.over.setAlignment(Qt.AlignmentFlag.AlignRight)
-        for label in (self.under, self.center, self.over):
+        self.summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        for label in (self.under, self.center, self.over, self.summary):
             label.setStyleSheet(f"color: {MUTED};")
         labels = QHBoxLayout()
         labels.setContentsMargins(0, 0, 0, 0)
@@ -66,10 +82,25 @@ class RatioLegend(QWidget):
         layout.setSpacing(1)
         layout.addWidget(self.bar)
         layout.addLayout(labels)
+        layout.addWidget(self.summary)
 
-    def set_values(self, center: float | None, n: int) -> None:
-        self.center.setText(f"median ratio {center:.2f} · n={n:,}" if center is not None
-                            else "no sales with a usable land ratio")
+    def set_values(self, overlay: RatioOverlay) -> None:
+        if overlay.relative:
+            self.under.setText(f"{overlay.low:.2f} low")
+            self.center.setText(f"{overlay.center:.2f} (median)")
+            self.over.setText(f"high {overlay.high:.2f}")
+            centre = f"the shown sales' median ({overlay.center:.2f}): blue is low and red high relative to it"
+        else:
+            self.under.setText(f"{overlay.low:.2f} under")
+            self.center.setText(f"{overlay.center:.2f}")
+            self.over.setText(f"over {overlay.high:.2f}")
+            centre = f"{overlay.center:.2f}: blue is under-valued and red over-valued"
+        self.summary.setText(f"median ratio {overlay.median:.2f} · n={overlay.n:,}" if overlay.median is not None
+                             else "no sales with a usable land ratio")
+        self.setToolTip(
+            f"Sale points are coloured by land ratio on a scale centred on {centre}. The ends of the bar "
+            f"flex to the {RATIO_SCALE_PERCENTILE}th percentile of the shown sales' distance from the centre "
+            f"(anything further is full colour), but are never closer to it than ×/÷ {RATIO_MIN_BOUND:.2f}.")
 
 
 @dataclass
@@ -245,13 +276,23 @@ class SalesPane(QWidget):
         self.in_neighborhood = QCheckBox("Selected neighborhood only")
         self.color_by = QComboBox()
         self.color_by.addItem("Flag", COLOR_BY_FLAG)
-        self.color_by.addItem("Ratio", COLOR_BY_RATIO)
-        self.color_by.setToolTip("Colour the sale points on the map by flag, or by land ratio "
-                                 "(land value ÷ market, diverging around the local median)")
+        self.color_by.addItem("Ratio (abs)", COLOR_BY_RATIO)
+        self.color_by.addItem("Ratio (rel)", COLOR_BY_RATIO_REL)
+        self.color_by.setToolTip(
+            "Colour the sale points on the map by flag, or by land ratio (land value ÷ market):\n"
+            "Ratio (abs): centred on 1.00, blue under-valued and red over-valued. Best for vacant sales, "
+            "to see whether the land table meets the market.\n"
+            "Ratio (rel): centred on the shown sales' median, blue low and red high relative to it. Best "
+            "for improved sales, whose ratios sit near the allocation, to see high and low clusters.")
         self.show_on_map = QCheckBox("Show on map")
         self.show_on_map.setChecked(True)
         self.legend = RatioLegend()
         self.legend.setVisible(False)
+        self.shape_key = QLabel("On the map:  ● vacant   ■ improved   ▲ sale type unknown")
+        self.shape_key.setStyleSheet(f"color: {MUTED}; padding-left: 4px;")
+        self.shape_key.setToolTip("The shape of a sale's marker on the map shows its type; "
+                                  "its colour shows its flag or land ratio")
+        self.show_on_map.toggled.connect(self.shape_key.setVisible)
         for widget in (self.type_filter, self.flag_filter):
             widget.currentIndexChanged.connect(self.apply_filters)
         self.in_neighborhood.toggled.connect(self.apply_filters)
@@ -297,6 +338,7 @@ class SalesPane(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addLayout(filters)
         layout.addWidget(self.legend)
+        layout.addWidget(self.shape_key)
         layout.addWidget(self.table, 1)
         layout.addLayout(buttons)
         layout.addWidget(self.summary)
@@ -337,15 +379,15 @@ class SalesPane(QWidget):
     # Map colour mode --------------------------------------------------------------------------
 
     def color_mode(self) -> str:
-        """COLOR_BY_FLAG or COLOR_BY_RATIO: how the map should colour the sale points."""
+        """COLOR_BY_FLAG, COLOR_BY_RATIO or COLOR_BY_RATIO_REL: how the map colours the sale points."""
         return self.color_by.currentData()
 
-    def set_ratio_legend(self, center: float | None, n: int) -> None:
-        """Update the ratio legend with the median the overlay is centred on."""
-        self.legend.set_values(center, n)
+    def set_ratio_legend(self, overlay: RatioOverlay) -> None:
+        """Update the ratio legend with the overlay's current bounds and median."""
+        self.legend.set_values(overlay)
 
     def _color_mode_changed(self) -> None:
-        self.legend.setVisible(self.color_mode() == COLOR_BY_RATIO)
+        self.legend.setVisible(self.color_mode() in RATIO_MODES)
         self.colorModeChanged.emit()
 
     def _update_summary(self) -> None:

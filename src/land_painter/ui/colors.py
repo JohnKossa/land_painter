@@ -6,6 +6,8 @@ Panels import the semantic names (``GOOD``/``BAD``/``MUTED``) or the raw palette
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 # Raw palette
@@ -22,38 +24,66 @@ ERROR = RED    # error / disqualified
 
 
 # --- Sale-ratio overlay -----------------------------------------------------------------
-# A diverging ramp (ColorBrewer RdBu endpoints) for colouring sale points by how far
-# their land ratio sits from the local median: blue = land value below the market
-# (under-valued), red = above (over-valued), near-white at the median. The spread is
-# measured in log space because ratios are multiplicative.
+# A diverging ramp (ColorBrewer RdBu endpoints) for colouring sale points by their land
+# ratio, near-white at a centre, blue below it and red above. Two centres:
+# - absolute: 1.0, so blue is land value below the market and red above, and raising a
+#   rate visibly shifts the map toward red (for vacant sales, which should sit at 1.0);
+# - relative: the median of the shown sales, so high and low clusters stand out however
+#   the whole set sits (for improved sales, whose land ratio sits near the allocation).
+# Distance from the centre is measured in log space because ratios are multiplicative
+# (half is as far below as double is above). The colour range flexes with the data,
+# symmetric about the centre: it reaches the RATIO_SCALE_PERCENTILE-th percentile of the
+# sales' distance from it (so a stray outlier can't wash the map out), and never less than
+# ×/÷ RATIO_MIN_BOUND (so a tight neighborhood stays pale rather than looking alarming).
 
-RATIO_UNDER = (33, 102, 172)      # blue: land value below the local market
-RATIO_MID = (247, 247, 247)       # near-white: at the median ratio
-RATIO_OVER = (178, 24, 43)        # red: land value above the local market
+RATIO_UNDER = (33, 102, 172)      # blue: below the centre
+RATIO_MID = (247, 247, 247)       # near-white: at the centre
+RATIO_OVER = (178, 24, 43)        # red: above the centre
 RATIO_NODATA = (150, 150, 150, 120)  # translucent grey: no usable ratio
-RATIO_CLAMP_PERCENTILE = 90       # |log deviation| at this percentile maps to full saturation
+RATIO_CENTER = 1.0                # the absolute centre
+RATIO_SCALE_PERCENTILE = 95       # distance from the centre at this percentile maps to full colour…
+RATIO_MIN_BOUND = 1.10            # …but full colour is never closer to the centre than ×/÷ this
+RATIO_STEPS = 32                  # shades on each side of the centre
 
 
-def ratio_colors(ratios: np.ndarray) -> tuple[bytes, float | None, int]:
-    """RGBA bytes colouring each ratio by its log-deviation from the median.
+@dataclass(frozen=True)
+class RatioOverlay:
+    """Sale-point colours and what the legend needs to explain them."""
 
-    Returns ``(rgba_bytes, center, n_valued)``. ``center`` is the median of the
-    usable ratios (None when there are none). Colours diverge blue↔red around it,
-    clamped so the ``RATIO_CLAMP_PERCENTILE``-th percentile of the absolute log
-    deviation reaches full saturation. Undefined or non-positive ratios get
-    ``RATIO_NODATA``.
-    """
+    rgba: bytes
+    median: float | None  # of the usable ratios; None when there are none
+    n: int                # sales with a usable ratio
+    center: float         # the white ratio: 1.0, or the median when relative
+    spread: float         # full colour is at center × spread (red) and center ÷ spread (blue)
+    relative: bool
+
+    @property
+    def high(self) -> float:
+        return self.center * self.spread
+
+    @property
+    def low(self) -> float:
+        return self.center / self.spread
+
+
+def ratio_colors(ratios: np.ndarray, relative: bool = False) -> RatioOverlay:
+    """RGBA colours for each ratio by its log-distance from 1.0, or from the median when
+    ``relative`` (see above). Undefined or non-positive ratios get ``RATIO_NODATA``."""
     ratios = np.asarray(ratios, dtype=float)
     rgba = np.empty((len(ratios), 4), dtype=np.uint8)
     rgba[:] = RATIO_NODATA
     valued = ~np.isnan(ratios) & (ratios > 0)
     k = int(valued.sum())
+    floor = float(np.log(RATIO_MIN_BOUND))
     if not k:
-        return rgba.tobytes(), None, 0
-    center = float(np.median(ratios[valued]))
+        return RatioOverlay(rgba.tobytes(), None, 0, RATIO_CENTER, RATIO_MIN_BOUND, relative)
+    median = float(np.median(ratios[valued]))
+    center = median if relative else RATIO_CENTER
     deviation = np.log(ratios[valued] / center)
-    scale = float(np.percentile(np.abs(deviation), RATIO_CLAMP_PERCENTILE)) if k > 1 else 0.0
-    t = np.clip(deviation / scale, -1.0, 1.0) if scale > 0 else np.zeros_like(deviation)
+    scale = max(float(np.percentile(np.abs(deviation), RATIO_SCALE_PERCENTILE)), floor)
+    # In RATIO_STEPS steps each side: indistinguishable from a smooth ramp, and the map
+    # without a GPU draws one stamp per colour, so it needs few colours.
+    t = np.round(np.clip(deviation / scale, -1.0, 1.0) * RATIO_STEPS) / RATIO_STEPS
     mid, under, over = (np.asarray(c, dtype=float) for c in (RATIO_MID, RATIO_UNDER, RATIO_OVER))
     tt = t[:, None]
     rgb = np.where(tt < 0, mid + (under - mid) * -tt, mid + (over - mid) * tt)
@@ -61,7 +91,7 @@ def ratio_colors(ratios: np.ndarray) -> tuple[bytes, float | None, int]:
     block[:, :3] = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
     block[:, 3] = 255
     rgba[valued] = block
-    return rgba.tobytes(), center, k
+    return RatioOverlay(rgba.tobytes(), median, k, center, float(np.exp(scale)), relative)
 
 
 def css_hex(rgb: tuple[int, int, int]) -> str:
