@@ -242,6 +242,7 @@ A dock tab beside Sales that compares one attribute's distribution across the ne
   * Combined groups ("+ sub-neighborhoods", "Rest of …") appear as ⊕ entries above the tree. They're rebuilt from the current tree on every change, so they follow renames and reassignments, and they're dropped if their neighborhood is deleted. Clear removes them.
 * **Map linking:** clicking a bar shows its parcels on the map. For a sales row, these are the sold parcels. Clicking a row's label shows all of that group's parcels. Shown parcels are drawn near-opaque and every other parcel fades; there's no outline-only mode, so a scattered set stays visible at county zoom. The clicked bar gets a ring, and a row's label goes bold. A strip above the chart says what's on the map, with **Zoom to** (fit the map to those parcels) and **Clear map**. Clicking the same bar again also clears. The highlight clears when the comparison changes (new bins), or when the tab is hidden. A bar's parcels use the same bin assignment as its count (one shared function), so the two always agree.
 * It recomputes when land values, neighborhoods or sale flags change, but only while the tab is visible.
+* **Layout:** the attribute, what to compare and the log scale stay at the top. Below them are the sections Neighborhoods, Distribution, Summary and How different?, on a section board as in the Neighborhood panel: one column or two by width, collapsible, movable, and remembered.
 
 ## Interface
 User should be presented with a screen before the map in which they upload their parcel geometry and CSVs of their vacant sales, improved sales, characteristics, cost values, and any other relevant data. The application should parse the files and allow the user to perform reconciliation of their data (see Data Reconciliation).
@@ -249,6 +250,7 @@ User should be presented with a screen before the map in which they upload their
 User should have a pane for vacant sales that allows them to flag "known good" sales and "disqualified" sales. These will affect the metrics supplied to the user.
 * The pane shows vacant sales by default and can switch to improved or all sales; it can also filter by flag and to the selected neighborhood (including its sub-neighborhoods).
 * Columns include each mapped unit of measure and, for vacant sales, price per unit, to help spot outliers.
+* The filters take a second row when the pane is narrow. Sales and Compare share one width, which is remembered per computer.
 * Flags apply to all selected rows (buttons, context menu, or keys G / U / D). Each flag change is one undoable action.
 * Shown sales appear as dots on the map, colored by flag. Selecting a sale outlines its parcel; double-clicking flies the map to it; clicking a dot selects its row.
 

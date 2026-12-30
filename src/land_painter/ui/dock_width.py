@@ -1,4 +1,4 @@
-"""Keeps a docked panel at the width its user last gave it, between runs too.
+"""Keeps docked panels at the width the user last gave them, between runs too.
 
 Only a drag of the border beside the panel counts as giving it a width. It also gets narrower
 or wider when the window is resized or another panel opens, and that must not be remembered.
@@ -15,17 +15,23 @@ SIDES = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidget
 
 
 class DockWidth(QObject):
-    """``key`` names the panel in the saved settings; ``default`` is its width until the user
-    chooses one."""
+    """One width for ``docks``: a single panel, or several that share a place as tabs. ``key``
+    names it in the saved settings; ``default`` is the width until the user chooses one."""
 
-    def __init__(self, window: QMainWindow, dock: QDockWidget, key: str, default: int):
-        super().__init__(dock)
-        self._window, self._dock, self._key = window, dock, key
+    def __init__(self, window: QMainWindow, docks: list[QDockWidget], key: str, default: int):
+        super().__init__(window)
+        self._window, self._key = window, key
+        self._dock = docks[0]  # the one last brought into view
         self.width = load_width(key) or default
         self._before = 0  # the width when the mouse was pressed
         window.installEventFilter(self)  # the borders between docks belong to the window
-        dock.visibilityChanged.connect(lambda visible: visible and self.restore())
-        dock.topLevelChanged.connect(lambda floating: floating or QTimer.singleShot(0, self, self.restore))
+        for dock in docks:
+            dock.visibilityChanged.connect(lambda visible, dock=dock: visible and self._shown(dock))
+            dock.topLevelChanged.connect(lambda floating: floating or QTimer.singleShot(0, self, self.restore))
+
+    def _shown(self, dock: QDockWidget) -> None:
+        self._dock = dock
+        self.restore()
 
     def _docked(self) -> bool:
         return (self._dock.isVisible() and not self._dock.isFloating()

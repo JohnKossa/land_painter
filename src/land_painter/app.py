@@ -280,6 +280,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
     def _build_compare_pane(self) -> None:
         from .ui.compare_pane import ComparePane
+        from .ui.dock_width import DockWidth
 
         self.compare_pane = ComparePane(self.session)
         self.compare_pane.map_selection = self.selected
@@ -296,6 +297,9 @@ class MainWindow(SessionFilesMixin, QMainWindow):
             self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             self.resizeDocks([dock], [620], Qt.Orientation.Horizontal)
         self._view_menu().addAction(dock.toggleViewAction())
+        self.compare_dock = dock
+        self._side_width = DockWidth(self, [d for d in (sales_dock, dock) if d is not None], "sales_compare",
+                                     default=620)
 
     def _build_neighborhood_popup(self) -> None:
         from .ui.dock_width import DockWidth
@@ -323,7 +327,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         dock.setWidget(self.popup)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
         dock.hide()
-        self._popup_width = DockWidth(self, dock, "neighborhood", default=self.popup.minimumWidth() + 16)
+        self._popup_width = DockWidth(self, [dock], "neighborhood", default=self.popup.minimumWidth() + 16)
         # The panel's metrics (and the spatial permutation test) are only computed
         # while the dock is shown; compute them when it opens. See _refresh_panel_metrics.
         dock.visibilityChanged.connect(self._popup_visibility)

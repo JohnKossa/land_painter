@@ -1,0 +1,58 @@
+"""Sales and Compare share a place in the window: how narrow it gets, and that its width is kept."""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from test_responsiveness import qapp, session  # noqa: F401 - fixtures
+
+
+def settle(app):
+    for _ in range(5):
+        app.processEvents()
+
+
+def test_the_sales_filters_wrap_and_both_tabs_share_a_remembered_width(qapp, session):  # noqa: F811
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QBoxLayout
+    from test_section import send_move
+
+    from land_painter.app import MainWindow
+    from land_painter.ui.section import load_width
+
+    def open_window():
+        w = MainWindow(session)
+        w._discard_on_close = True
+        w.resize(1900, 900)
+        w.show()
+        settle(qapp)
+        return w
+
+    w = open_window()
+    sales, wide = w.sales_pane, QBoxLayout.Direction.LeftToRight
+    needed = max(sales.minimumWidth(), w.compare_pane.minimumWidth())
+    assert needed < sales._one_row  # neither tab keeps the space as wide as the filters in one row
+    border = QPoint(w.sales_dock.geometry().left() - 3, 400)
+    before, to = w.sales_dock.width(), border + QPoint(w.sales_dock.width() - needed, 0)
+    QTest.mousePress(w, Qt.MouseButton.LeftButton, pos=border)
+    send_move(qapp, w, to)
+    settle(qapp)
+    QTest.mouseRelease(w, Qt.MouseButton.LeftButton, pos=to)
+    settle(qapp)
+    given = w.sales_dock.width()
+    assert given < before and abs(given - needed) <= 3 and load_width("sales_compare") == given
+    assert sales.filters.direction() != wide
+    assert sales.show_on_map.geometry().right() <= sales.width()
+
+    w.compare_dock.raise_()
+    settle(qapp)
+    assert w.compare_dock.width() == given
+    w.close()
+
+    again = open_window()
+    assert again.sales_dock.width() == given
+    again.resizeDocks([again.sales_dock], [sales._one_row + 20], Qt.Orientation.Horizontal)
+    settle(qapp)
+    assert again.sales_pane.filters.direction() == wide
+    again.close()

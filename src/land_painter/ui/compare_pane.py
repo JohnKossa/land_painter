@@ -4,8 +4,9 @@ Small multiples (one histogram row per group) on a shared x-axis, shared bins
 and a shared y-scale, so positions and heights compare directly. Bars are
 shares of each group, so groups of different sizes compare. Identity is
 carried by each row's label; color only separates parcels from sales in the
-"sales vs. parcels" view (with a legend). Below the chart: a summary table and
-a matrix of pairwise effect sizes.
+"sales vs. parcels" view (with a legend). The other sections are the choice of
+neighborhoods, a summary table and a matrix of pairwise effect sizes. What is
+compared stays above them all, since it is changed while reading the results.
 """
 
 from __future__ import annotations
@@ -13,14 +14,12 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
-    QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -28,7 +27,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QToolTip,
@@ -58,6 +56,8 @@ from ..compare import (
 )
 from ..session import Session
 from .colors import MUTED, themed
+from .section import Section, fit_rows
+from .section_board import SectionBoard, WheelGuard
 
 # Validated reference palette (dataviz skill): categorical slots 1–2, and the blue sequential ramp.
 SERIES = {"light": {PARCELS: "#2a78d6", SALES: "#eb6834"}, "dark": {PARCELS: "#3987e5", SALES: "#d95926"}}
@@ -128,7 +128,7 @@ def log_ticks(low: float, high: float) -> list[float]:
 
 class SmallMultiples(QWidget):
     RIGHT, ROW, TOP, AXIS, GAP = 64, 54, 10, 40, 2
-    MIN_LEFT, MAX_LEFT_SHARE = 120, 0.4  # label column: fits the longest label, within these bounds
+    MIN_LEFT, MAX_LEFT_SHARE = 70, 0.4  # label column: fits the longest label, within these bounds
 
     @property
     def LEFT(self) -> int:  # noqa: N802 - reads like the other layout constants
@@ -307,8 +307,10 @@ class SmallMultiples(QWidget):
                 label = compact(value, r.attribute.fmt)
                 painter.drawText(QRectF(x - 40, axis_y + 2, 80, 16), Qt.AlignmentFlag.AlignHCenter, label)
             caption = r.attribute.label + (" (log scale)" if h.log else "") + " · tick = median · ◂/▸ off-scale"
-            painter.drawText(QRectF(plot.left(), axis_y + 18, plot.width(), 16), Qt.AlignmentFlag.AlignHCenter,
-                             caption)
+            space = min(self.width(), 2 * plot.center().x(), 2 * (self.width() - plot.center().x()))
+            caption = QFontMetrics(small).elidedText(caption, Qt.TextElideMode.ElideRight, int(space))
+            painter.drawText(QRectF(plot.center().x() - space / 2, axis_y + 18, space, 16),
+                             Qt.AlignmentFlag.AlignHCenter, caption)
 
     # Hover --------------------------------------------------------------------------------------
 
@@ -395,7 +397,9 @@ class ComparePane(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Filter neighborhoods…")
         self.hoods = QListWidget()
-        self.hoods.setMaximumHeight(150)
+        self.hoods.setFixedHeight(130)
+        self.hoods.setToolTip("A neighborhood in the tree means the parcels directly in it, as elsewhere in the "
+                              "app.\n⊕ combined groups (from the shortcuts) include sub-neighborhoods.")
         add = QPushButton("Add map selection")
         add.setToolTip("Check the neighborhood selected on the map")
         add.clicked.connect(self._add_selection)
@@ -422,18 +426,24 @@ class ComparePane(QWidget):
         shortcuts.addWidget(rest)
         shortcuts.addStretch()
         self._extras: list[tuple] = []  # keys of combined groups ("subtree" / "rest"), shown above the tree
-        hood_box = QGroupBox("Neighborhoods")
-        hood_box.setToolTip("A neighborhood in the tree means the parcels directly in it, as elsewhere in the "
-                            "app.\n⊕ combined groups (from the shortcuts) include sub-neighborhoods.")
-        h_layout = QVBoxLayout(hood_box)
-        h_layout.addWidget(self.search)
-        h_layout.addWidget(self.hoods)
-        h_layout.addLayout(buttons)
-        h_layout.addLayout(shortcuts)
+        self.notice = QLabel()  # why a shortcut did nothing
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet(f"color: {themed(MUTED)}")
+        self.notice.hide()
+        content = QVBoxLayout()
+        content.addWidget(self.search)
+        content.addWidget(self.hoods)
+        content.addLayout(buttons)
+        content.addLayout(shortcuts)
+        content.addWidget(self.notice)
+        self.hoods_section = Section("Neighborhoods", "compare.neighborhoods", content)
 
         # Attribute and population
         self.attribute = QComboBox()
         self.attribute.setMaxVisibleItems(30)
+        self.attribute.setToolTip("The attribute to compare")
+        self.attribute.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.attribute.setMinimumContentsLength(12)  # a long name is cut short in a narrow panel
         model = self.attribute.model()
         heading = None
         for a in self._attributes:
@@ -452,14 +462,12 @@ class ComparePane(QWidget):
                                    "its parcels: are the sales representative?")
         self.log = QCheckBox("Log scale")
         self.log.setToolTip("For skewed values such as lot size or price. Values ≤ 0 count as off-scale.")
-        form = QFormLayout()
-        form.addRow("Attribute:", self.attribute)
-        form.addRow("Compare:", self.population)
-        form.addRow("", self.log)
-
         top = QHBoxLayout()
-        top.addWidget(hood_box, 1)
-        top.addLayout(form, 1)
+        top.addWidget(self.attribute, 1)
+        top.addWidget(self.population)
+        top.addWidget(self.log)
+        self._wheel = WheelGuard()
+        self._wheel.watch(self.attribute, self.population)
 
         self.message = QLabel()
         self.message.setWordWrap(True)
@@ -477,32 +485,32 @@ class ComparePane(QWidget):
         self.matrix.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.matrix.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.matrix.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.matrix_title = QLabel("<b>How different?</b> (each cell: the column compared with the row) ⓘ")
-        self.matrix_note = QLabel()  # one-line legend; the full explanation is the tooltip
-        self.matrix_note.setStyleSheet(f"color: {themed(MUTED)}")
+        self.matrix_note = QLabel()  # a short legend; the full explanation is the tooltip
+        self.summary_note = QLabel("Check one or more neighborhoods to compare.")
+        for note in (self.matrix_note, self.summary_note):
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color: {themed(MUTED)}")
         for table in (self.summary, self.matrix):
-            table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             table.setSizeAdjustPolicy(QAbstractItemView.SizeAdjustPolicy.AdjustIgnored)
+            table.installEventFilter(self)  # its height depends on its width: see _fit_table
 
-        # Everything below the controls in one scrolling column, each part at its natural height
-        body = QWidget()
-        b_layout = QVBoxLayout(body)
-        b_layout.setContentsMargins(0, 0, 0, 0)
-        b_layout.addWidget(self.chart)
-        b_layout.addWidget(self.summary)
-        b_layout.addWidget(self.matrix_title)
-        b_layout.addWidget(self.matrix)
-        b_layout.addWidget(self.matrix_note)
-        b_layout.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(body)
+        def section(title: str, key: str, *widgets: QWidget) -> Section:
+            content = QVBoxLayout()
+            for widget in widgets:
+                content.addWidget(widget)
+            return Section(title, key, content)
+
+        self.chart_section = section("Distribution", "compare.distribution", self.message, self.chart)
+        self.summary_section = section("Summary", "compare.summary", self.summary, self.summary_note)
+        self.matrix_section = section("How different?", "compare.difference", self.matrix, self.matrix_note)
+        self.board = SectionBoard("compare", [self.hoods_section, self.chart_section, self.summary_section,
+                                              self.matrix_section],
+                                  right=[self.chart_section, self.matrix_section])
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
         layout.addLayout(top)
-        layout.addWidget(self.message)
         # What the map is showing (visible only while a bar or row is linked to the map)
         self.focus_label = QLabel()
         self.focus_label.setWordWrap(True)
@@ -522,7 +530,8 @@ class ComparePane(QWidget):
         layout.addWidget(self.focus_bar)
         self.chart.barClicked.connect(self._bar_clicked)
         self.chart.rowClicked.connect(self._row_clicked)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(self.board, 1)
+        self.setMinimumWidth(self.board.column_width + 12)
 
         self.search.textChanged.connect(self._filter)
         self.hoods.itemChanged.connect(self._recompute)
@@ -572,7 +581,7 @@ class ComparePane(QWidget):
         model = self.session.neighborhoods
         kids = model.children(self.map_selection)
         if not kids:
-            self.message.setText(f"{model.neighborhoods[self.map_selection].name} has no child neighborhoods.")
+            self._say(f"{model.neighborhoods[self.map_selection].name} has no child neighborhoods.")
             return
         # Each piece of the split is its whole region: a child with sub-neighborhoods includes them
         keys = [("subtree", k) if has_descendants(model, k) else ("hood", k) for k in kids]
@@ -585,14 +594,18 @@ class ComparePane(QWidget):
         index = self.map_selection
         rest = rest_of_parent_selection(model, index)
         if rest is None:
-            self.message.setText(f"{model.neighborhoods[index].name} is the top neighborhood: it has no parent "
-                                 "to compare against. Select a child neighborhood on the map first.")
+            self._say(f"{model.neighborhoods[index].name} is the top neighborhood: it has no parent "
+                      "to compare against. Select a child neighborhood on the map first.")
             return
         # The selection includes its own sub-neighborhoods, so the two groups split the parent between them
         mine = ("subtree", index) if has_descendants(model, index) else ("hood", index)
         self._extras = [key for key in (mine, rest.key) if key[0] != "hood"]
         self._rebuild_list(check={mine, rest.key})
         self._recompute()
+
+    def _say(self, notice: str) -> None:
+        self.notice.setText(notice)
+        self.notice.setVisible(bool(notice))
 
     def _filter(self) -> None:
         text = self.search.text().lower()
@@ -686,6 +699,7 @@ class ComparePane(QWidget):
             self._dirty = True
             return
         self._dirty = False
+        self._say("")
         attr = self.current_attribute()
         model = self.session.neighborhoods
         hoods = [s for s in (selection_for(model, key) for key in self.checked()) if s is not None]
@@ -713,25 +727,47 @@ class ComparePane(QWidget):
         self.chart.set_result(r)
         self._show_summary(r)
         self._show_matrix(r)
-        self._fit_tables()
+        self._show_summaries(r)
+        for table in (self.summary, self.matrix):
+            table.setVisible(table.rowCount() > 0)
+            table.resizeRowsToContents()
+            self._fit_table(table)
+        self.chart.setVisible(bool(r and r.groups))
+        self.summary_note.setVisible(self.summary.rowCount() == 0)
+
+    def _show_summaries(self, r: Comparison | None) -> None:
+        """What each section's title bar says while it is collapsed."""
+        self.hoods_section.set_summary(f"{len(self.checked()):,} checked")
+        if r is None or not r.groups:
+            for section in (self.chart_section, self.summary_section, self.matrix_section):
+                section.set_summary("")
+            return
+        self.chart_section.set_summary(r.attribute.label + (" · log" if r.histogram and r.histogram.log else ""))
+        medians = [s.median for s in r.summaries if s.median is not None]
+        low, high = (compact(f(medians), r.attribute.fmt) if medians else "" for f in (min, max))
+        self.summary_section.set_summary("" if not medians else f"median {low}" if low == high
+                                         else f"medians {low} to {high}")
+        most = max((e for e in r.effects if e.size is not None), key=lambda e: abs(e.size), default=None)
+        self.matrix_section.set_summary("" if most is None else
+                                        f"most: {r.groups[most.a].label} and {r.groups[most.b].label}, "
+                                        f"{most.magnitude}")
 
     MAX_TABLE_ROWS = 8  # beyond this a table scrolls
 
-    def _fit_tables(self) -> None:
-        """Size each table to its rows (scrolling past MAX_TABLE_ROWS); hide it when empty."""
-        for table in (self.summary, self.matrix):
-            table.setVisible(table.rowCount() > 0)
-            if not table.rowCount():
-                continue
-            table.resizeRowsToContents()
-            rows = min(table.rowCount(), self.MAX_TABLE_ROWS)
-            height = table.horizontalHeader().sizeHint().height() + 2 * table.frameWidth() + 2
-            height += sum(table.rowHeight(r) for r in range(rows))
-            width = table.verticalHeader().width() + sum(table.columnWidth(c) for c in range(table.columnCount()))
-            if width > table.viewport().width():  # room for a horizontal scrollbar
-                height += table.horizontalScrollBar().sizeHint().height()
-            table.setFixedHeight(height)
-        self.matrix_title.setVisible(self.matrix.isVisible())
+    def eventFilter(self, watched, event) -> bool:
+        if (event.type() == QEvent.Type.Resize and watched in (self.summary, self.matrix)
+                and event.size().width() != event.oldSize().width()):
+            self._fit_table(watched)
+        return super().eventFilter(watched, event)
+
+    def _fit_table(self, table: QTableWidget) -> None:
+        """As tall as its rows, with room for a sideways scroll bar only when it needs one."""
+        needed = sum(table.columnWidth(c) for c in range(table.columnCount())) + 2 * table.frameWidth()
+        if not table.verticalHeader().isHidden():
+            needed += table.verticalHeader().sizeHint().width()
+        if table.rowCount() > self.MAX_TABLE_ROWS:
+            needed += table.verticalScrollBar().sizeHint().width()
+        fit_rows(table, most=self.MAX_TABLE_ROWS, scrolls_sideways=needed > table.width())
 
     def _show_summary(self, r: Comparison | None) -> None:
         table = self.summary
@@ -765,7 +801,7 @@ class ComparePane(QWidget):
         if r is None or len(r.groups) < 2:
             table.setRowCount(0)
             table.setColumnCount(0)
-            self.matrix_note.setText("Check two or more groups to compare them." if r and r.groups else "")
+            self.matrix_note.setText("Check two or more groups to compare them.")
             return
         k = len(r.groups)
         labels = [g.label for g in r.groups]
@@ -803,20 +839,21 @@ class ComparePane(QWidget):
                 table.setItem(i, j, item)
         if categorical:
             levels = CRAMER_LEVELS
-            self.matrix_note.setText(f"Cramér's V, 0 = same mix, 1 = no overlap · shading: small ≥ {levels[0]}, "
+            self.matrix_note.setText(f"ⓘ Cramér's V, 0 = same mix, 1 = no overlap · shading: small ≥ {levels[0]}, "
                                      f"medium ≥ {levels[1]}, large ≥ {levels[2]}")
             tip = ("Cramér's V measures how different the two groups' category mixes are, from 0 (the same "
                    "shares) to 1 (no category in common).")
         else:
             levels = CLIFF_LEVELS
-            self.matrix_note.setText(f"Cliff's δ, +1 = column always larger, 0 = no tendency · shading by |δ|: "
+            self.matrix_note.setText("ⓘ Each cell: the column compared with the row. "
+                                     f"Cliff's δ, +1 = column always larger, 0 = no tendency · shading by |δ|: "
                                      f"small ≥ {levels[0]}, medium ≥ {levels[1]}, large ≥ {levels[2]}")
             tip = ("Cliff's δ = P(column > row) − P(column < row). +1 means every value in the column's group is "
                    "larger than every value in the row's; 0 means neither tends to be larger. It's rank-based, so "
                    "outliers and skew don't drive it.\nHover a cell for the median change and the KS distance.")
         tip += ("\n\nThese are effect sizes, not p-values: with many parcels almost any difference is "
                 "'significant', so what matters is how big it is.")
-        for widget in (self.matrix_title, self.matrix_note, self.matrix):
+        for widget in (self.matrix_note, self.matrix):
             widget.setToolTip(tip)
 
     @staticmethod
