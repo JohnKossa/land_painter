@@ -110,7 +110,7 @@ def test_the_dialog_reads_the_same_and_has_the_middle_scope(qapp, session, monke
     assert "40 improved sales (10 with the amenity) across 2 neighborhoods" in summary
     assert AmenityCheckDialog.remembered_scope == PARENT
     if not expected.market_distinguishable:
-        assert "of the market premium" not in summary  # no share of a premium that may be nothing
+        assert "of the market premium" not in dialog.reading.text()  # no share of a premium that may be nothing
     again = AmenityCheckDialog(session, CHILD, draft, draft.adjustments[0], "Lake")
     assert again.parent_scope.isChecked()  # remembered for the next one
     again.deleteLater()

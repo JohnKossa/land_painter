@@ -1628,7 +1628,7 @@ class LandTablePanel(QWidget):
         dialog = AmenityCheckDialog(self.session, self.neighborhood, self.draft, adjustment,
                                     self.adjustments.item(row, 0).text(), parent=self)
         try:
-            dialog.exec()
+            dialog.check()
         finally:
             dialog.deleteLater()
 
