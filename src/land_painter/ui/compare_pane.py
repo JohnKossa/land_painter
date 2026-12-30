@@ -57,7 +57,7 @@ from ..compare import (
     selection_for,
 )
 from ..session import Session
-from .colors import MUTED
+from .colors import MUTED, themed
 
 # Validated reference palette (dataviz skill): categorical slots 1–2, and the blue sequential ramp.
 SERIES = {"light": {PARCELS: "#2a78d6", SALES: "#eb6834"}, "dark": {PARCELS: "#3987e5", SALES: "#d95926"}}
@@ -463,7 +463,7 @@ class ComparePane(QWidget):
 
         self.message = QLabel()
         self.message.setWordWrap(True)
-        self.message.setStyleSheet(f"color: {MUTED}")
+        self.message.setStyleSheet(f"color: {themed(MUTED)}")
 
         self.chart = SmallMultiples()
 
@@ -479,7 +479,7 @@ class ComparePane(QWidget):
         self.matrix.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.matrix_title = QLabel("<b>How different?</b> (each cell: the column compared with the row) ⓘ")
         self.matrix_note = QLabel()  # one-line legend; the full explanation is the tooltip
-        self.matrix_note.setStyleSheet(f"color: {MUTED}")
+        self.matrix_note.setStyleSheet(f"color: {themed(MUTED)}")
         for table in (self.summary, self.matrix):
             table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             table.setSizeAdjustPolicy(QAbstractItemView.SizeAdjustPolicy.AdjustIgnored)

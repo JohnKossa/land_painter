@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from ..format import money, percent
 from ..metrics import CHD_MIN_PARCELS, CHD_TARGET, NeighborhoodRow, neighborhood_table
 from ..session import Session
-from .colors import BAD, MUTED
+from .colors import BAD, MUTED, themed
 from .metrics_panel import UNDEFINED, fmt, stat_color
 from .split_check import NumericItem
 from .tasks import run_with_progress
@@ -58,7 +58,7 @@ class NeighborhoodMetricsDialog(QDialog):
         self._session = session
 
         self.note = QLabel()
-        self.note.setStyleSheet(f"color: {MUTED}")
+        self.note.setStyleSheet(f"color: {themed(MUTED)}")
         self.note.setWordWrap(True)
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
@@ -72,7 +72,7 @@ class NeighborhoodMetricsDialog(QDialog):
         self.table.cellDoubleClicked.connect(self._activated)
         help_label = QLabel("ⓘ How to read this (hover)")
         help_label.setToolTip(EXPLAIN)
-        help_label.setStyleSheet(f"color: {MUTED}")
+        help_label.setStyleSheet(f"color: {themed(MUTED)}")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         refresh = QPushButton("Refresh")
@@ -114,7 +114,7 @@ class NeighborhoodMetricsDialog(QDialog):
             if stat is not None:
                 color = stat_color(stat, value)
             if color is not None:
-                item.setForeground(QColor(color))
+                item.setForeground(QColor(themed(color)))
             return item
 
         name = QTableWidgetItem(row.name)
@@ -122,7 +122,7 @@ class NeighborhoodMetricsDialog(QDialog):
         items = [name, QTableWidgetItem(row.path), number(f"{row.n_parcels:,}", row.n_parcels)]
         unit = QTableWidgetItem(row.unit if row.unit is not None else NO_TABLE)
         if row.unit is None:
-            unit.setForeground(QColor(MUTED))
+            unit.setForeground(QColor(themed(MUTED)))
         adjustments = f"  (+{row.n_adjustments} adj.)" if row.n_adjustments else ""
         items += [unit, number(money(row.rate, decimals=2, blank="") + adjustments if row.rate is not None else "",
                                row.rate),

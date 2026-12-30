@@ -91,7 +91,7 @@ The application must not hard-code assumptions about the shape of the input data
 
 * A single file may fill several roles (e.g. one "universe" file supplying parcel geometry, characteristics, and cost values).
 * The user maps columns to roles: parcel key, geometry, sale price (time-adjusted), sale date, vacant/improved indicator, replacement cost, depreciated cost, and each unit of measure. Where a role could reasonably combine several columns (e.g. building cost plus outbuilding cost), the user decides.
-* The application may *suggest* mappings (e.g. by column name), but the user confirms them.
+* The application may *suggest* mappings (e.g. by column name), but the user confirms them. Which value marks a vacant sale is suggested only when it is plain (e.g. "Vacant", or "Y" in a column named for vacant sales); otherwise the user must choose it before continuing.
 * The review shows summary statistics for mapped columns and flags suspect values for the user to decide on, rather than silently fixing them: keys that don't match across files, zero or negative values in unit-of-measure columns, implausible outliers or sentinel values, and nulls.
 
 After upload, the application parses the files and lets the user reconcile the data:
@@ -257,8 +257,13 @@ Map should treat everything initially as a single neighborhood and allow the use
 Map panel should have an unobtrusive but always-present current land ratio study results somewhere near the top of the window.
 
 User should be able to click a neighborhood and have a pop-up that allows them to edit the land table for that neighborhood and also presents the metrics, tests, and evidence at a glance.
-* The pop-up is a floating window that opens beside the click and follows later clicks; it can be docked into the main window. Opening on click can be turned off (View menu).
-* It shows the neighborhood's name with Rename and Delete, the land table editor (with a searchable neighborhood picker), and the metrics and evidence side by side.
+* The pop-up is a panel docked beside the map, one column wide at first. It opens with the first click and follows later clicks. The width the user gives it is remembered per computer. It can also be dragged out to float. Opening on click can be turned off (View menu).
+* A header shows the neighborhood's name (a searchable picker), its parcel and sale counts, and Rename, Split, Merge and Delete (in a ⋯ menu when the panel is narrow). Below it are the land table editor, the metrics and the evidence.
+* These are divided into **sections**: Land rate, Adjustments and Land values; Land ratio study, Uniformity, Land allocation, Change from previous roll, and Evidence. Each section has a title bar that collapses it (▼ open, ▶ collapsed). A collapsed section shows its key figures in the title bar. Which sections are collapsed is remembered per computer, across neighborhoods and restarts.
+* The sections are in one column when the panel is narrow and two when it is wide. Only the user changes the width: collapsing or moving a section never resizes the panel or changes the number of columns.
+* Sections are dragged by their title bars to reorder them or, with two columns, to move them across. A title bar's context menu does the same, and has Collapse all, Expand all and Reset section order. The arrangement is one order plus which sections are on the right, so it carries over between widths. It's remembered per computer.
+* Apply, Revert and Remove land table sit below the sections, so they're always visible.
+* Terminology: windows nest as dock, then panel, then section. A panel's sections are laid out by a section board. Use "section" for any titled box within a panel.
 
 User should be able to shift click and drag to lasso parcels within the currently selected neighborhood to form a new sub-neighborhood, and ctrl+shift click and drag to reassign lassoed parcels from any neighborhood into the selected one. Neighborhood splits are done by parcel lasso: any parcel the lasso touches or crosses becomes part of the new neighborhood (parcels are never split).
 

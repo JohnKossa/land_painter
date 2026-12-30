@@ -298,6 +298,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self._view_menu().addAction(dock.toggleViewAction())
 
     def _build_neighborhood_popup(self) -> None:
+        from .ui.dock_width import DockWidth
         from .ui.land_table_panel import LandTablePanel
         from .ui.metrics_panel import MetricsPanel
         from .ui.neighborhood_popup import NeighborhoodPopup
@@ -315,14 +316,14 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self.land_panel.convertRequested.connect(self._convert_adjustment)
         self.popup.show_neighborhood(self.selected)
 
-        # A floating dock: it pops up beside the map, and can be docked if preferred.
+        # Docked beside the map, one column of sections wide until the user widens it. It opens
+        # with the first neighborhood clicked, and can be dragged out to float.
         self.popup_dock = dock = QDockWidget("Neighborhood", self)
         dock.setObjectName("neighborhood")
         dock.setWidget(self.popup)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
-        dock.setFloating(True)
-        dock.resize(1020, 760)
         dock.hide()
+        self._popup_width = DockWidth(self, dock, "neighborhood", default=self.popup.minimumWidth() + 16)
         # The panel's metrics (and the spatial permutation test) are only computed
         # while the dock is shown; compute them when it opens. See _refresh_panel_metrics.
         dock.visibilityChanged.connect(self._popup_visibility)
@@ -646,7 +647,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
         Skipped while the popup is hidden (recomputed when it is shown, via
         _popup_visibility), so that every map click, flag and edit doesn't pay for
-        metrics nothing shows: the popup is floating and hidden by default.
+        metrics nothing shows: the popup is hidden by default.
 
         The spatial permutation test is the expensive part, a second or more for a
         neighborhood with thousands of vacant sales. Where it isn't quick it is worked
@@ -668,8 +669,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         test = prepared if isinstance(prepared, spatial.SpatialTest) else None
         if test is None and prepared.quick:
             test = spatial.run(prepared)
-        self.metrics_panel.show_metrics(model.neighborhoods[self.selected].name, metrics, unit, test,
-                                        spatial_pending=test is None)
+        self.metrics_panel.show_metrics(metrics, unit, test, spatial_pending=test is None)
         if test is None:
             self._spatial_job.start(lambda: spatial.run(prepared), self.metrics_panel.show_spatial)
 

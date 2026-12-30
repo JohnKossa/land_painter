@@ -25,10 +25,10 @@ from PySide6.QtWidgets import (
 
 from ..allocation import WITHIN, Z95, AmenityCheck, Premium, amenity_allocation, verdict
 from ..data.config import CONTINUOUS
-from ..format import money, percent, span
+from ..format import money, percent
 from ..land_table import LOT, Adjustment, LandTable, excess_quantity
 from ..session import Session
-from .colors import BAD, GOOD, MUTED
+from .colors import BAD, GOOD, MUTED, span, themed
 
 ALL, PARENT, ONE = "all", "parent", "neighborhood"
 EXPLAIN = (
@@ -148,7 +148,7 @@ class AmenityCheckDialog(QDialog):
         self.summary.setToolTip(EXPLAIN)
         help_label = QLabel("ⓘ What to look for (hover)")
         help_label.setToolTip(EXPLAIN)
-        help_label.setStyleSheet(f"color: {MUTED}")
+        help_label.setStyleSheet(f"color: {themed(MUTED)}")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)

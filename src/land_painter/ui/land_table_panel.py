@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -75,13 +74,24 @@ from ..metrics import (
     residual_signal,
 )
 from ..session import Session
-from .colors import AMBER, MUTED
+from .colors import AMBER, MUTED, span, themed
 from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
 from .number_box import NumberBox
 from .rate_curve import TAIL, RateCurve
+from .section import Section, fit_rows
+from .section_board import WheelGuard
 
 MAX_BREAKPOINTS = 12
+ADJUSTMENT_ROWS = (2, 8)  # the fewest and most the adjustments table has room for
+
+
+def curve_text(rate: MarginalRate) -> str:
+    """The rates in words, e.g. "$2.38 to 11,000 · $1.74 beyond"."""
+    edges = [*rate.breakpoints, None]
+    text = " · ".join(f"{money(r, decimals=2)} {'to ' + f'{edge:,.0f}' if edge is not None else 'beyond'}"
+                      for r, edge in zip(rate.rates, edges))
+    return f"{money(rate.intercept)} to start, then {text}" if rate.intercept else text
 
 
 def summarize(values: np.ndarray) -> str:
@@ -113,6 +123,8 @@ class NeighborhoodPicker(QComboBox):
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.setMaxVisibleItems(25)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(18)  # a long name must not widen the window
         completer = QCompleter(self.model(), self)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
@@ -151,6 +163,7 @@ class NeighborhoodPicker(QComboBox):
     def set_current(self, index: int) -> None:
         self.blockSignals(True)
         self.setCurrentIndex(self.findData(index))
+        self.setEditText(self.currentText().strip())  # the indent is for the list
         self.blockSignals(False)
 
     def _completed(self, text: str) -> None:
@@ -210,7 +223,7 @@ class ConditionPicker(QWidget):
         presets = QHBoxLayout()
         presets.setSpacing(3)
         snap_label = QLabel("Snap to:")
-        snap_label.setStyleSheet(f"color: {MUTED}")
+        snap_label.setStyleSheet(f"color: {themed(MUTED)}")
         presets.addWidget(snap_label)
         for p in PERCENTILE_PRESETS:
             button = QToolButton()
@@ -459,7 +472,7 @@ class FilterEditor(QWidget):
         box.setContentsMargins(8, 6, 8, 8)
         header = QHBoxLayout()
         picker.and_label = QLabel()
-        picker.and_label.setStyleSheet(f"color: {MUTED}; font-weight: bold")
+        picker.and_label.setStyleSheet(f"color: {themed(MUTED)}; font-weight: bold")
         header.addWidget(picker.and_label)
         header.addStretch()
         picker.remove_button = QToolButton()
@@ -520,7 +533,7 @@ class _CandidatesDialog(QDialog):
             f"improved sales are measured apart, and the list is sorted by the {sorted_by}. Watch the "
             "sale count (n), and note it measures each field on its own, ignoring overlap between them.")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
 
         self.table = QTableWidget(len(signals), 5)
         self.table.setHorizontalHeaderLabels(["Field", "Vacant", "Improved", "Where the effect is", "Sales (n)"])
@@ -622,7 +635,7 @@ class AdjustmentDialog(QDialog):
         self.guess.setEnabled(base_table is not None)
         self.guess_info = QLabel()
         self.guess_info.setWordWrap(True)
-        self.guess_info.setStyleSheet(f"color: {MUTED}")
+        self.guess_info.setStyleSheet(f"color: {themed(MUTED)}")
         # A figure for each market, each with its own Use button; nothing is filled in until one is chosen.
         self._guesses: dict[str, float | None] = {VACANT: None, IMPROVED: None}
         self.guess_labels: dict[str, QLabel] = {}
@@ -920,7 +933,7 @@ class SplitDialog(QDialog):
         intro.setWordWrap(True)
         note = QLabel(SNAPSHOT_NOTE)
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
 
         form = QFormLayout()
         form.addRow("Parcels where:", self.filters)
@@ -994,6 +1007,9 @@ class AmountSpinBox(NumberBox):
 
 
 class LandTablePanel(QWidget):
+    """The land table editor. Its own widget is the row of buttons (Apply, Revert, …); its
+    sections, the picker and the counts are placed by the pop-up it is part of."""
+
     neighborhoodChosen = Signal(int)
     applyRequested = Signal(int, object)  # neighborhood, LandTable | None
     applyToChildrenRequested = Signal(int)
@@ -1009,18 +1025,18 @@ class LandTablePanel(QWidget):
         self.picker = NeighborhoodPicker()
         self.picker.chosen.connect(self.neighborhoodChosen)
         self.info = QLabel()
+        self.info.setToolTip("Parcels directly in this neighborhood, and the neighborhoods under it")
 
-        # No-table page
-        empty = QWidget()
-        e_layout = QVBoxLayout(empty)
+        # Shown in place of the editor when there is no table
+        self.no_table = QWidget()
+        e_layout = QVBoxLayout(self.no_table)
+        e_layout.setContentsMargins(0, 0, 0, 0)
         e_layout.addWidget(QLabel("This neighborhood has no land table."))
         create = QPushButton("Create land table")
         create.clicked.connect(self._create)
         e_layout.addWidget(create)
-        e_layout.addStretch()
 
-        # Editor page
-        editor = QWidget()
+        self.editor = QWidget()
         self.unit = QComboBox()
         for name in session.dataset.unit_names():
             self.unit.addItem(name)
@@ -1063,42 +1079,43 @@ class LandTablePanel(QWidget):
         edit.clicked.connect(self._edit_adjustment)
         remove = QPushButton("Remove")
         remove.clicked.connect(self._remove_adjustment)
-        check = QPushButton("Check against market…")
-        check.setToolTip("Is the selected adjustment's amenity premium booked as land or as building, and does it\n"
-                         "match what the market pays? (Land/building allocation test.)")
+        check = QPushButton("Check market…")
+        check.setToolTip("Check against market: is the selected adjustment's amenity premium booked as land or as\n"
+                         "building, and does it match what the market pays? (Land/building allocation test.)")
         check.clicked.connect(self._check_adjustment)
         adj_buttons = QHBoxLayout()
         for b in (add, edit, remove, check):
             adj_buttons.addWidget(b)
         adj_buttons.addStretch()
-        adj_box = QGroupBox("Adjustments (multipliers apply first, then additions)")
-        a_layout = QVBoxLayout(adj_box)
+        note = QLabel("Multipliers apply first, then additions")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
+        a_layout = QVBoxLayout()
+        a_layout.addWidget(note)
         a_layout.addWidget(self.adjustments)
         a_layout.addLayout(adj_buttons)
 
-        remove_table = QPushButton("Remove land table")
-        remove_table.clicked.connect(self._remove_table)
-        ed_layout = QVBoxLayout(editor)
+        self.adjustments_section = Section("Adjustments", "neighborhood.adjustments", a_layout, self)
+
+        ed_layout = QVBoxLayout(self.editor)
         ed_layout.setContentsMargins(0, 0, 0, 0)
         ed_layout.addLayout(form)
         ed_layout.addWidget(self.curve_box)
-        ed_layout.addWidget(adj_box, 1)
-        ed_layout.addWidget(remove_table, 0, Qt.AlignmentFlag.AlignLeft)
-
-        self.pages = QStackedWidget()
-        self.pages.addWidget(empty)
-        self.pages.addWidget(editor)
+        rate_layout = QVBoxLayout()
+        rate_layout.addWidget(self.no_table)
+        rate_layout.addWidget(self.editor)
+        self.rate_section = Section("Land rate", "neighborhood.land_rate", rate_layout, self)
 
         self.applied_summary = QLabel()
         self.applied_summary.setWordWrap(True)
         self.draft_summary = QLabel()
         self.draft_summary.setWordWrap(True)
-        self.draft_summary.setStyleSheet("color: #e5c07b")
-        summary_box = QGroupBox("Land values in this neighborhood")
-        s_layout = QFormLayout(summary_box)
+        self.draft_summary.setStyleSheet(f"color: {themed(AMBER)}")
+        s_layout = QFormLayout()
         s_layout.addRow("Applied:", self.applied_summary)
         s_layout.addRow("Draft:", self.draft_summary)
+        self.values_section = Section("Land values", "neighborhood.land_values", s_layout, self)
 
+        # Outside the sections, so that collapsing them never hides unapplied changes.
         self.apply_button = QPushButton("Apply")
         self.apply_button.setDefault(True)
         self.apply_button.clicked.connect(self._apply)
@@ -1106,20 +1123,20 @@ class LandTablePanel(QWidget):
         self.revert_button.clicked.connect(self._revert)
         self.children_button = QPushButton()
         self.children_button.clicked.connect(lambda: self.applyToChildrenRequested.emit(self.neighborhood))
+        self.remove_table_button = QPushButton("Remove land table")
+        self.remove_table_button.clicked.connect(self._remove_table)
         actions = QHBoxLayout()
         actions.addWidget(self.apply_button)
         actions.addWidget(self.revert_button)
         actions.addStretch()
+        actions.addWidget(self.remove_table_button)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.addWidget(self.picker)
-        layout.addWidget(self.info)
-        layout.addWidget(self.pages, 1)
-        layout.addWidget(summary_box)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(actions)
         layout.addWidget(self.children_button)
 
+        WheelGuard(self).watch(self.unit, self.rate_model, self.breakpoints)
         self.unit.currentIndexChanged.connect(self._edited)
         self.rate.valueChanged.connect(self._rate_edited)
         self.rate_model.currentIndexChanged.connect(self._model_changed)
@@ -1162,8 +1179,8 @@ class LandTablePanel(QWidget):
         self.picker.set_neighborhoods(self.session, self.neighborhood)
         self._parcels = np.flatnonzero(model.assignment == self.neighborhood)
         n_children = len(model.children(self.neighborhood))
-        self.info.setText(f"{len(self._parcels):,} parcels directly in this neighborhood · "
-                          f"{n_children:,} child neighborhood{'s' if n_children != 1 else ''}")
+        children = f" · {n_children:,} {'child' if n_children == 1 else 'children'}" if n_children else ""
+        self.info.setText(f"{len(self._parcels):,} parcels{children}")
         self.children_button.setText("Apply this land table to the child neighborhood" if n_children == 1
                                      else f"Apply this land table to all {n_children:,} child neighborhoods")
         self.children_button.setVisible(n_children > 0)
@@ -1173,7 +1190,9 @@ class LandTablePanel(QWidget):
 
     def _show_draft(self) -> None:
         table = self.draft
-        self.pages.setCurrentIndex(0 if table is None else 1)
+        self.no_table.setVisible(table is None)
+        for w in (self.editor, self.adjustments_section, self.remove_table_button):
+            w.setVisible(table is not None)
         if table is not None:
             self.unit.blockSignals(True)
             self.unit.setCurrentText(table.unit)
@@ -1234,6 +1253,7 @@ class LandTablePanel(QWidget):
         for c in (1, 2, 3):
             self.adjustments.resizeColumnToContents(c)
         self.adjustments.setColumnWidth(2, max(self.adjustments.columnWidth(2), 110))
+        fit_rows(self.adjustments, *ADJUSTMENT_ROWS)
 
     def _update_state(self) -> None:
         self._preview_timer.stop()  # whatever was pending is covered by this refresh
@@ -1251,9 +1271,23 @@ class LandTablePanel(QWidget):
             self.draft_summary.setText(text)
         else:
             self.draft_summary.setText("(no unapplied changes)")
-        self.apply_button.setEnabled(self.dirty)
-        self.revert_button.setEnabled(self.dirty)
-        self.children_button.setEnabled(not self.dirty)
+        self._show_dirty()
+
+    def _show_dirty(self) -> None:
+        """What follows the draft at once: the buttons, and the collapsed sections' summaries."""
+        dirty, table = self.dirty, self.draft
+        self.apply_button.setEnabled(dirty)
+        self.revert_button.setEnabled(dirty)
+        self.children_button.setEnabled(not dirty)
+        if table is None:
+            self.rate_section.set_summary("No land table")
+        else:
+            rate = (curve_text(table.rate) if isinstance(table.rate, MarginalRate)
+                    else money(table.rate.rate, decimals=2))
+            self.rate_section.set_summary(f"{table.unit} · {rate}")
+            n = len(table.adjustments)
+            self.adjustments_section.set_summary(f"{n:,} adjustment{'s' if n != 1 else ''}" if n else "None")
+        self.values_section.set_summary("Unapplied changes" if dirty else self.applied_summary.text())
 
     # --- Editing -------------------------------------------------------------------------------
 
@@ -1272,9 +1306,7 @@ class LandTablePanel(QWidget):
         self._preview_soon()
 
     def _preview_soon(self) -> None:
-        self.apply_button.setEnabled(self.dirty)
-        self.revert_button.setEnabled(self.dirty)
-        self.children_button.setEnabled(not self.dirty)
+        self._show_dirty()
         self._preview_timer.start()
 
     # --- Marginal rate table -------------------------------------------------------------------
@@ -1289,9 +1321,10 @@ class LandTablePanel(QWidget):
         self.breakpoints.setRange(0, MAX_BREAKPOINTS)
         self.breakpoints.setToolTip("A breakpoint that is added lands on the curve, so nothing changes until you "
                                     "move it.\nRemoving takes out the selected breakpoint, or the last.")
-        self.show_vacant = QCheckBox("Vacant sales")
-        self.show_improved = QCheckBox("Improved sales")
-        self.show_improved.setToolTip("Sale price less depreciated cost")
+        self.show_vacant = QCheckBox("Vacant")
+        self.show_vacant.setToolTip("Show vacant sales")
+        self.show_improved = QCheckBox("Improved")
+        self.show_improved.setToolTip("Show improved sales: sale price less depreciated cost")
         self.log_size = QCheckBox("Log size")
         for box in (self.show_vacant, self.show_improved):
             box.setChecked(True)
@@ -1344,7 +1377,7 @@ class LandTablePanel(QWidget):
         level.addWidget(self.fit_button)
         self.fit_note = QLabel()
         self.fit_note.setWordWrap(True)
-        self.fit_note.setStyleSheet(f"color: {MUTED}")
+        self.fit_note.setStyleSheet(f"color: {themed(MUTED)}")
         self.fit_note.hide()
 
         self.curve_note = QLabel()
@@ -1501,16 +1534,11 @@ class LandTablePanel(QWidget):
     def _describe_curve(self) -> None:
         """The table in words under the figure, and a flag where a rate rises with size."""
         rate = self.draft.rate
-        edges = [*rate.breakpoints, None]
-        parts = [f"{money(r, decimals=2)} {'to ' + f'{edge:,.0f}' if edge is not None else 'beyond'}"
-                 for r, edge in zip(rate.rates, edges)]
-        text = " · ".join(parts)
-        if rate.intercept:
-            text = f"{money(rate.intercept)} to start, then " + text
+        text = curve_text(rate)
         rising = [edge for edge, low, high in zip(rate.breakpoints, rate.rates, rate.rates[1:]) if high > low]
         if rising:
-            text += "<br>" + f"<span style='color:{AMBER}'>The rate rises with size after " + \
-                ", ".join(f"{edge:,.0f}" for edge in rising) + ".</span>"
+            text += "<br>" + span("The rate rises with size after "
+                                  + ", ".join(f"{edge:,.0f}" for edge in rising) + ".", AMBER)
         self.curve_note.setText(text)
 
     def _amount_edited(self, row: int, value: float) -> None:

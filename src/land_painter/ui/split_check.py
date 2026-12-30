@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..format import money, span
+from ..format import money
 from ..land_table import LOT
 from ..session import Session
 from ..split import (
@@ -35,7 +35,7 @@ from ..split import (
     parcel_groups,
     split_check,
 )
-from .colors import BAD, GOOD, MUTED
+from .colors import BAD, GOOD, MUTED, span, themed
 
 EXPLAIN = (
     "What this checks: whether the current roll has loaded location value onto buildings instead of land.\n\n"
@@ -96,7 +96,7 @@ class SplitCheckDialog(QDialog):
         self.reading.setTextFormat(Qt.TextFormat.RichText)
         help_label = QLabel("ⓘ What to look for (hover)")
         help_label.setToolTip(EXPLAIN)
-        help_label.setStyleSheet(f"color: {MUTED}")
+        help_label.setStyleSheet(f"color: {themed(MUTED)}")
 
         self.groups = QTableWidget(0, 5)
         self.groups.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)

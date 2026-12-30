@@ -255,6 +255,24 @@ def suggest(field_id: str, columns: dict[str, str]) -> str | None:
     return None
 
 
+def suggest_vacant_value(column: str, values: list[str]) -> str | None:
+    """The one of ``values`` in the ``column`` that plainly means a vacant sale, or None to have the user say.
+
+    A wrong guess swaps vacant and improved sales, so it must be plain: a value that says vacant, or
+    a yes or no in a column whose name says what it is a yes or no to.
+    """
+    plain = {v: v.strip().lower() for v in values}
+    says = [v for v, text in plain.items() if re.match(r"vac(ant)?\b", text)]
+    if not says and "i" in plain.values():
+        says = [v for v, text in plain.items() if text == "v"]  # the usual V/I code
+    if not says and not re.search(r"(^|[^a-z])(not?|non|un)[^a-z]*(vac|impr)", column, re.IGNORECASE):
+        vacant, improved = (re.search(word, column, re.IGNORECASE) for word in ("vac", "impr"))
+        if bool(vacant) != bool(improved):
+            wanted = {"true", "t", "yes", "y", "1", "1.0"} if vacant else {"false", "f", "no", "n", "0", "0.0"}
+            says = [v for v, text in plain.items() if text in wanted]
+    return says[0] if len(says) == 1 else None
+
+
 def suggest_roles(info: SourceInfo) -> list[str]:
     looks_like_sales = suggest(SALE_PRICE, info.columns) is not None and suggest(SALE_DATE, info.columns) is not None
     if looks_like_sales:

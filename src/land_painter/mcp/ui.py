@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..ui.colors import AMBER
+from ..ui.colors import AMBER, themed
 from .bridge import Bridge
 from .server import McpServer, ToolError
 from .tools import FULL, INSTRUCTIONS, READ_ONLY, Context, mcp_tools
@@ -325,7 +325,7 @@ class _Indicator(QLabel):
         text = self._state.status()
         full = self._state.access == FULL
         self.setText(text)
-        self.setStyleSheet(f"color: {AMBER}; font-weight: bold" if full else "")
+        self.setStyleSheet(f"color: {themed(AMBER)}; font-weight: bold" if full else "")
         self.setToolTip(("An AI model can read this session and apply land tables to it." if full
                          else "An AI model can read this session. It cannot change it.")
                         + " Change this under Tools → AI Model Connections.")

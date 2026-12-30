@@ -71,6 +71,7 @@ from ..data.config import (
     SalesMapping,
     suggest,
     suggest_roles,
+    suggest_vacant_value,
     unit_field,
 )
 from ..data.review import (
@@ -91,7 +92,7 @@ from ..data.review import (
 )
 from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect, read_columns
 from ..format import number
-from .colors import AMBER, GREEN, MUTED, RED
+from .colors import AMBER, GREEN, MUTED, RED, themed
 from .tasks import run_with_progress
 
 NONE_LABEL = "(none)"
@@ -151,7 +152,7 @@ def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kin
             table.setCellWidget(r, 6, category_combo(categories, p.config_key))
         note = QTableWidgetItem(p.review or "")
         if p.review:
-            note.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
+            note.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[WARNING]))))
         table.setItem(r, REVIEW_COLUMN, note)
     table.resizeColumnsToContents()
 
@@ -248,9 +249,9 @@ class AddUnitDialog(QDialog):
         self.columns.itemDoubleClicked.connect(lambda _: self._accept_if_ready())
         self.summary = QLabel("Choose the column that holds this unit's amount for each parcel.")
         self.summary.setWordWrap(True)
-        self.summary.setStyleSheet(f"color: {MUTED}")
+        self.summary.setStyleSheet(f"color: {themed(MUTED)}")
         self.problem = QLabel()
-        self.problem.setStyleSheet(f"color: {SEVERITY_COLORS[WARNING]}")
+        self.problem.setStyleSheet(f"color: {themed(SEVERITY_COLORS[WARNING])}")
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self._accept_if_ready)
         self.buttons.rejected.connect(self.reject)
@@ -359,7 +360,7 @@ class FilesPage(QWizardPage):
         open_session = QPushButton("Open an existing session instead…")
         open_session.clicked.connect(self._open_session)
         self.problem = QLabel()
-        self.problem.setStyleSheet(f"color: {SEVERITY_COLORS[WARNING]}")
+        self.problem.setStyleSheet(f"color: {themed(SEVERITY_COLORS[WARNING])}")
 
         buttons = QHBoxLayout()
         buttons.addWidget(add)
@@ -559,6 +560,8 @@ class ColumnsPage(QWizardPage):
             self.sale_vacant = self._sales_combo(SALE_VACANT, (BOOLEAN, TEXT, *NUMERIC))
             self.vacant_value = QComboBox()
             self.vacant_value.setEditable(True)
+            self.vacant_value.lineEdit().setPlaceholderText("Choose the value that means a vacant sale")
+            self.vacant_value.editTextChanged.connect(self.completeChanged)
             self.sale_vacant.currentIndexChanged.connect(self._fill_vacant_values)
             for combo in (self.sale_key, self.sale_price, self.sale_date, self.sale_vacant):
                 combo.currentIndexChanged.connect(self.completeChanged)
@@ -599,7 +602,7 @@ class ColumnsPage(QWizardPage):
                       "depreciated cost above, so it's only meaningful if that cost is location-free (cost "
                       "book only, no neighborhood or market factor).")
         note.setWordWrap(True)
-        note.setStyleSheet(f"color: {MUTED}")
+        note.setStyleSheet(f"color: {themed(MUTED)}")
         form.addRow(note)
         layout.addWidget(roll)
 
@@ -642,14 +645,22 @@ class ColumnsPage(QWizardPage):
         self.vacant_value.clear()
         if ref is None:
             return
-        kind = self._wizard.infos[ref.file].columns[ref.column]
         try:
             values = distinct_values(read_columns(ref.file, [ref.column]).to_series())
         except Exception:  # noqa: BLE001 - leave the box editable if the read fails
             values = []
         self.vacant_value.addItems(values)
-        if kind == BOOLEAN and "true" in values:
-            self.vacant_value.setCurrentText("true")
+        # Never just the first: a wrong one silently swaps vacant and improved sales.
+        suggested = suggest_vacant_value(ref.column, values)
+        self.vacant_value.setCurrentIndex(-1 if suggested is None else self._vacant_index(suggested))
+
+    def _vacant_index(self, value: str) -> int:
+        return self.vacant_value.findText(value, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchCaseSensitive)
+
+    def _vacant_text(self) -> str:
+        """As typed, less stray spaces; but a value of the file's own is kept exactly, to match it."""
+        text = self.vacant_value.currentText()
+        return text if self._vacant_index(text) >= 0 else text.strip()
 
     def _add_unit_row(self, name: str, ref: ColumnRef | None = None) -> None:
         combo = ColumnCombo(self._unit_options, allow_none=True)
@@ -673,6 +684,10 @@ class ColumnsPage(QWizardPage):
                 self._add_unit_row(name)
             self.unit_combos[name].set_ref(ref)
         self.neighborhood.set_ref(config.neighborhood)
+        if config.sales and self.sales_file and config.sales_file == self.sales_file:
+            self.sale_vacant.set_ref(ColumnRef(self.sales_file, config.sales.vacant))
+            if self.sale_vacant.ref() is not None:
+                self.vacant_value.setCurrentText(config.sales.vacant_values[0])
 
     # Result ---------------------------------------------------------------------------------
 
@@ -680,7 +695,8 @@ class ColumnsPage(QWizardPage):
         if self.parcel_key.ref() is None or any(c.ref() is None for c in self.attribute_keys.values()):
             return False
         if self.sales_file:
-            return all(c.ref() is not None for c in (self.sale_key, self.sale_price, self.sale_date, self.sale_vacant))
+            return (all(c.ref() is not None for c in (self.sale_key, self.sale_price, self.sale_date, self.sale_vacant))
+                    and bool(self._vacant_text().strip()))
         return True
 
     def build_config(self) -> ImportConfig:
@@ -691,7 +707,7 @@ class ColumnsPage(QWizardPage):
                 price=self.sale_price.ref().column,
                 date=self.sale_date.ref().column,
                 vacant=self.sale_vacant.ref().column,
-                vacant_values=[self.vacant_value.currentText().strip()],
+                vacant_values=[self._vacant_text()],
             )
         return ImportConfig(
             files=self._wizard.files_page.file_specs(),
@@ -806,7 +822,7 @@ class ReviewPage(QWizardPage):
             issues.append(Issue(INFO, f"{n:,} neighborhoods will be imported."))
         for issue in sorted(issues, key=lambda i: (ERROR, WARNING, INFO).index(i.severity)):
             item = QListWidgetItem(f"{issue.severity.upper()}: {issue.message}")
-            item.setForeground(QBrush(QColor(SEVERITY_COLORS[issue.severity])))
+            item.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[issue.severity]))))
             self.issues.addItem(item)
         if not issues:
             self.issues.addItem("No problems found.")
@@ -857,7 +873,7 @@ class ReviewPage(QWizardPage):
             for c, text in cells.items():
                 item = QTableWidgetItem(text)
                 if c in (4, 5, 6, 7, 8) and text not in ("", "0"):
-                    item.setForeground(QBrush(QColor(SEVERITY_COLORS[WARNING])))
+                    item.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[WARNING]))))
                 self.fields.setItem(r, c, item)
             if field_id not in (SALE_DATE, SALE_VACANT, NEIGHBORHOOD) and stats.low_fence is not None:
                 self.fields.item(r, 8).setToolTip(f"Outside {number(stats.low_fence)} to {number(stats.high_fence)} "

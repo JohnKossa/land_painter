@@ -14,6 +14,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from .colors import AMBER, CAPTION, themed
+
 # The view trims outliers past Tukey fences (Q1/Q3 ± K·IQR) so they don't crush the
 # bulk. K=3 ("far out") is conservative: it leaves ordinary right-skew fully visible
 # and only clips genuine extremes, which are then disclosed as edge tallies.
@@ -25,8 +27,6 @@ _LEFT = {"<", "<="}
 
 _BAR = QColor(120, 125, 135)          # unmatched bars
 _BAR_MATCH = QColor(90, 140, 200)     # bars on the matched side
-_LINE = QColor(229, 192, 123)         # threshold line (matches the "draft" accent)
-_LABEL = QColor(170, 170, 170)
 
 _MARGIN_X = 6
 _MARGIN_TOP = 18   # room for the threshold readout
@@ -151,7 +151,7 @@ class HistogramSlider(QWidget):
         rect = self._plot_rect()
 
         if self._n == 0:
-            painter.setPen(_LABEL)
+            painter.setPen(QColor(themed(CAPTION)))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                              "No values for this field in this neighborhood")
             return
@@ -173,9 +173,9 @@ class HistogramSlider(QWidget):
 
         # Threshold line + readout.
         lx = self._value_to_x(self._threshold, rect)
-        painter.setPen(QPen(_LINE, 2))
+        painter.setPen(QPen(QColor(themed(AMBER)), 2))
         painter.drawLine(QPointF(lx, rect.top() - 4), QPointF(lx, rect.bottom() + 2))
-        painter.setPen(_LINE)
+        painter.setPen(QColor(themed(AMBER)))
         label = f"{self._op} {_fmt(self._threshold)}"
         tw = painter.fontMetrics().horizontalAdvance(label)
         tx = min(max(rect.left(), lx - tw / 2), rect.right() - tw)
@@ -183,7 +183,7 @@ class HistogramSlider(QWidget):
 
         # Min / max axis labels — these are the clipped bounds, with a tally of any
         # parcels beyond them so the hidden tails are disclosed, not silently dropped.
-        painter.setPen(_LABEL)
+        painter.setPen(QColor(themed(CAPTION)))
         left = _fmt(self._vmin) + (f"  ◂{self._below:,}" if self._below else "")
         right = (f"{self._above:,}▸  " if self._above else "") + _fmt(self._vmax)
         painter.drawText(QRectF(rect.left(), rect.bottom() + 2, rect.width() / 2, _MARGIN_BOTTOM),

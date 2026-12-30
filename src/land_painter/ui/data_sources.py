@@ -45,6 +45,7 @@ from ..data.config import (
 from ..data.review import ERROR, ColumnProfile, KeyMatch, match_attribute_keys, profile_file
 from ..data.sources import FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect
 from ..session import Session
+from .colors import themed
 from .upload import (
     CATEGORY_TIP,
     CHARACTERISTIC_COLUMNS,
@@ -164,7 +165,7 @@ class AddSourceDialog(QDialog):
         self.issues.clear()
         for issue in m.issues:
             item = QListWidgetItem(issue.message)
-            item.setForeground(QBrush(QColor(SEVERITY_COLORS[issue.severity])))
+            item.setForeground(QBrush(QColor(themed(SEVERITY_COLORS[issue.severity]))))
             self.issues.addItem(item)
         self.issues.setVisible(bool(m.issues))
 

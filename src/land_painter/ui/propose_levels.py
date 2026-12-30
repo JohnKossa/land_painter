@@ -43,7 +43,7 @@ from ..format import money
 from ..land_table import LandTable, MarginalRate
 from ..metrics import IMPROVED, MIN_UNIT_COVERAGE, VACANT, improved_land_ratios, ratio_studies
 from ..session import Session
-from .colors import BAD, MUTED
+from .colors import BAD, MUTED, span, themed
 from .metrics_panel import fmt, stat_color
 from .split_check import NumericItem
 from .tasks import run_with_progress
@@ -174,7 +174,7 @@ class ProposeLevelsDialog(QDialog):
         self.table_source.setEnabled(False)
         self.table_warning = QLabel("Every neighborhood's unit, curve and adjustments will be replaced by this "
                                     "table's. Only the level stays its own.")
-        self.table_warning.setStyleSheet(f"color: {BAD}")
+        self.table_warning.setStyleSheet(f"color: {themed(BAD)}")
         self.table_warning.setVisible(False)
         structure = QButtonGroup(self)
         structure.addButton(self.own_tables)
@@ -202,7 +202,7 @@ class ProposeLevelsDialog(QDialog):
         settings.setColumnStretch(4, 1)
 
         self.roll_note = QLabel()
-        self.roll_note.setStyleSheet(f"color: {MUTED}")
+        self.roll_note.setStyleSheet(f"color: {themed(MUTED)}")
         self.roll_curve = QPushButton("Show the roll's curve…")
         self.roll_curve.clicked.connect(self._show_roll_curve)
         roll = QHBoxLayout()
@@ -224,7 +224,7 @@ class ProposeLevelsDialog(QDialog):
         self.market_notes = {VACANT: QLabel(), IMPROVED: QLabel()}
         for label in self.market_notes.values():
             label.setWordWrap(True)
-            label.setStyleSheet(f"color: {MUTED}")
+            label.setStyleSheet(f"color: {themed(MUTED)}")
         self.let_choose = QPushButton("Let held-out sales choose")
         self.let_choose.setToolTip("Go back to the rows leave-one-out picked.")
         self.let_choose.clicked.connect(self._reset_k)
@@ -238,7 +238,7 @@ class ProposeLevelsDialog(QDialog):
         lean.addLayout(notes, 2)
 
         self.note = QLabel()
-        self.note.setStyleSheet(f"color: {MUTED}")
+        self.note.setStyleSheet(f"color: {themed(MUTED)}")
         self.note.setWordWrap(True)
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
@@ -264,14 +264,14 @@ class ProposeLevelsDialog(QDialog):
         fill.addStretch(1)
         help_label = QLabel("ⓘ How to read this (hover)")
         help_label.setToolTip(EXPLAIN)
-        help_label.setStyleSheet(f"color: {MUTED}")
+        help_label.setStyleSheet(f"color: {themed(MUTED)}")
         fill.addWidget(help_label)
 
         self.result = QLabel()
         self.result.setWordWrap(True)
         self.result.setTextFormat(Qt.TextFormat.RichText)
         self.stale = QLabel("The session has changed since this was computed. Refresh before applying.")
-        self.stale.setStyleSheet(f"color: {BAD}")
+        self.stale.setStyleSheet(f"color: {themed(BAD)}")
         self.stale.setVisible(False)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.apply_button = QPushButton()
@@ -465,7 +465,7 @@ class ProposeLevelsDialog(QDialog):
                     font.setBold(chosen)
                     item.setFont(font)
                     if score is None:
-                        item.setForeground(QColor(MUTED))
+                        item.setForeground(QColor(themed(MUTED)))
                     table.setItem(r, column, item)
         for market, label in self.market_notes.items():
             label.setText(self._market_note(market))
@@ -492,7 +492,7 @@ class ProposeLevelsDialog(QDialog):
 
     def _show_rows(self) -> None:
         found, model, table = self._found, self._session.neighborhoods, self.table
-        faded = QColor(MUTED)
+        faded = QColor(themed(MUTED))
         plain = self.palette().text().color()
         self._filling = True
         table.setSortingEnabled(False)
@@ -503,7 +503,7 @@ class ProposeLevelsDialog(QDialog):
             item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             if color is not None:
-                item.setForeground(QColor(color))
+                item.setForeground(QColor(themed(color) if isinstance(color, str) else color))
             if tip:
                 item.setToolTip(tip)
             return item
@@ -722,7 +722,7 @@ class ProposeLevelsDialog(QDialog):
         def moved(name: str, before: float | None, to: float | None, digits: int) -> str:
             text = f"{name} {fmt(before, digits)}"
             if self._choices:
-                text += f" → <span style='color:{stat_color(name.lower(), to)}'>{fmt(to, digits)}</span>"
+                text += f" → {span(fmt(to, digits), stat_color(name.lower(), to))}"
             return text
 
         was, will = ratio_studies(session, mask, now)[0], ratio_studies(session, mask, after)[0]
