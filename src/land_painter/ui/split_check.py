@@ -56,6 +56,8 @@ EXPLAIN = (
     "manual, with no neighborhood or market factor baked in. If location is already in the cost, every ratio "
     f"sits near 1 and nothing shows up. Neighborhoods with fewer than {MIN_GROUP} improved parcels are left out.")
 
+RATIO = 2  # the neighborhoods' column of building-to-cost ratios
+
 
 def _num(value: float | None, digits: int = 3) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
@@ -101,6 +103,7 @@ class SplitCheckDialog(QDialog):
         self.groups = QTableWidget(0, 5)
         self.groups.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.groups.verticalHeader().setVisible(False)
+        self.groups.horizontalHeader().setSortIndicator(RATIO, Qt.SortOrder.DescendingOrder)  # until the user re-sorts
         self.groups.setSortingEnabled(True)
         self.groups.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.groups.setToolTip("Neighborhoods with the highest building-to-cost ratios are where location value "
