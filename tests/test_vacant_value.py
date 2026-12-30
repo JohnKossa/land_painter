@@ -68,12 +68,21 @@ def wizard(qapp, tmp_path):
         return w, w.currentPage()
 
     yield make
+    from land_painter.app import dispose
+
     for w in opened:
         w.close()
+        dispose(w)
+
+
+def check_off(page):
+    for check in page.checks.checks:
+        check.button.click()
 
 
 def test_a_plain_value_is_filled_in_even_when_it_is_not_the_most_common(wizard):
     _, page = wizard("vacant", ["N", "N", "Y"])
+    check_off(page)
     assert page.vacant_value.currentText() == "Y" and page.isComplete()
     assert page.build_config().sales.vacant_values == ["Y"]
 
@@ -86,6 +95,7 @@ def test_the_user_must_choose_when_it_is_not_plain(wizard):
     assert page.vacant_value.currentText() == "" and not next_button.isEnabled()
     assert [page.vacant_value.itemText(i) for i in range(page.vacant_value.count())] == ["A", "B"]
     page.vacant_value.setCurrentIndex(1)
+    check_off(page)
     assert next_button.isEnabled() and page.build_config().sales.vacant_values == ["B"]
     page.vacant_value.setEditText("  ")
     assert not next_button.isEnabled()
