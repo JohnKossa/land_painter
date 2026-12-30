@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import polars as pl
 
 from .data.config import DEPRECIATED_COST, ROLL_BUILDING, ROLL_LAND
 
@@ -50,8 +51,9 @@ def parcel_groups(session, group_by: str) -> tuple[np.ndarray, dict[int, str]]:
     if group_by == IMPORTED:
         codes = session.dataset.neighborhood_codes()
         names = codes.drop_nulls().unique().sort().to_list()
-        index = {name: i for i, name in enumerate(names)}
-        ids = np.array([index.get(c, -1) if c is not None else -1 for c in codes.to_list()])
+        if not names:
+            return np.full(len(codes), -1), {}
+        ids = codes.replace_strict(names, range(len(names)), default=-1, return_dtype=pl.Int64).to_numpy()
         return ids, dict(enumerate(names))
     model = session.neighborhoods
     return model.assignment.astype(np.int64), {i: n.name for i, n in enumerate(model.neighborhoods)}
@@ -86,6 +88,19 @@ def decompose(y: np.ndarray, groups: np.ndarray) -> Variance | None:
     return Variance(n, k, ss_between / ss_total,
                     (ss_between - (k - 1) * ms_within) / (ss_total + ms_within),
                     (ms_between - ms_within) / icc_denom if icc_denom > 0 else 0.0)
+
+
+def group_medians(values: np.ndarray, groups: np.ndarray, k: int) -> np.ndarray:
+    """The median of the finite ``values`` in each of the groups 0 to ``k`` − 1; NaN for one with none."""
+    finite = np.isfinite(values)
+    values, groups = values[finite], groups[finite]
+    ordered = values[np.lexsort((values, groups))]
+    counts = np.bincount(groups, minlength=k)
+    start = np.cumsum(counts) - counts
+    out, some = np.full(k, np.nan), counts > 0
+    low, high = (start + (counts - 1) // 2)[some], (start + counts // 2)[some]
+    out[some] = (ordered[low] + ordered[high]) / 2
+    return out
 
 
 @dataclass
@@ -171,17 +186,15 @@ def split_check(dataset, app_land: np.ndarray, group_ids: np.ndarray, group_name
             if ok.any():
                 setattr(result, attr, decompose(np.log(pu[ok]), groups[ok]))
 
-    for gid in np.unique(groups):
-        in_g = groups == gid
+    present, group = np.unique(groups, return_inverse=True)
 
-        def median(values, in_g=in_g):
-            if values is None:
-                return None
-            v = values[in_g]
-            v = v[np.isfinite(v)]
-            return float(np.median(v)) if len(v) else None
+    def medians(values: np.ndarray | None) -> list[float | None]:
+        if values is None:
+            return [None] * len(present)
+        return [None if np.isnan(v) else v for v in group_medians(values, group, len(present)).tolist()]
 
-        result.groups.append(GroupRow(group_names.get(int(gid), str(gid)), int(in_g.sum()),
-                                      float(np.median(ratio[in_g])), median(roll_pu), median(app_pu), int(gid)))
+    result.groups = [GroupRow(group_names.get(gid, str(gid)), n, ratio_b, roll, app, gid) for gid, n, ratio_b, roll, app
+                     in zip(present.tolist(), np.bincount(group).tolist(), medians(ratio), medians(roll_pu),
+                            medians(app_pu))]
     result.groups.sort(key=lambda r: r.building_ratio, reverse=True)
     return result

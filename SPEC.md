@@ -215,6 +215,7 @@ Spread of land values in the region is measured by **COD**.
   * **5a:** improved parcels with a positive roll building value and depreciated cost. ratio_b = roll building ÷ depreciated cost. One-way ANOVA of ln(ratio_b) by group gives η², ω² (adjusted) and a one-way random-effects ICC. ω² is highlighted at 0.06 or above (Cohen's "medium").
   * **5b:** the same decomposition for ln(roll land value per unit) on the same parcels. The session's land tables are shown alongside for reference. Leakage = building ω² ÷ roll land ω², highlighted at 0.75 or above (location split across both components).
   * A per-neighborhood table (median building ratio, median roll and session land per unit) is sorted by building ratio, so the neighborhoods where land is most likely under-booked come first.
+  * **Window:** sections Settings and Variance on the left, Neighborhoods on the right; one column when narrow. It checks when it opens and at each change of a setting, off the UI thread, with the results so far left up and faded. A check that takes more than a moment shows a progress bar and Cancel.
 * **Allocation ratios** are reported as the median across built parcels (depreciated cost > 0), or across improved sales for the sale-based ratio. The vacant-sales version uses the **mean** vacant sale price per unit (the spec's "average").
 * **Land value in excess of sale price:** count of usable sales (vacant and improved) whose parcel's land value exceeds the sale price.
 * **Previous roll** (shown when roll land value is mapped), for the neighborhood's parcels:

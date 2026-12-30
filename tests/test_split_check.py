@@ -5,7 +5,7 @@ from test_core import synthetic
 from land_painter.data.config import ColumnRef, parcel_only_config
 from land_painter.data.dataset import build_dataset
 from land_painter.data.sources import inspect
-from land_painter.split import MIN_GROUP, decompose, split_check
+from land_painter.split import MIN_GROUP, decompose, group_medians, split_check
 
 N = 200
 K = 10  # neighborhoods of 20
@@ -95,3 +95,30 @@ def test_needs_roll_building_and_cost(tmp_path):
     dataset.config.roll_building_value = []
     dataset.parcels = dataset.parcels.drop("roll_building_value")
     assert "roll building value" in run(dataset, hood).problem
+
+
+def test_group_medians_match_numpys():
+    rng = np.random.default_rng(2)
+    values, groups = rng.normal(size=500), rng.integers(0, 40, 500)
+    values[rng.random(500) < 0.2] = np.nan
+    values[groups == 7] = np.nan
+    found = group_medians(values, groups, 42)  # the last two have no members
+    for g in range(42):
+        mine = values[(groups == g) & np.isfinite(values)]
+        assert np.isnan(found[g]) if not len(mine) else found[g] == pytest.approx(np.median(mine), rel=1e-12)
+
+
+def test_parcels_without_an_imported_code_are_in_no_group():
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from land_painter.split import IMPORTED, parcel_groups
+
+    def groups(codes):
+        dataset = SimpleNamespace(neighborhood_codes=lambda: pl.Series(codes, dtype=pl.String))
+        ids, names = parcel_groups(SimpleNamespace(dataset=dataset), IMPORTED)
+        return ids.tolist(), names
+
+    assert groups(["b", None, "a", "b"]) == ([1, -1, 0, 1], {0: "a", 1: "b"})
+    assert groups([None, None]) == ([-1, -1], {})
