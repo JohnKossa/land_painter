@@ -168,3 +168,28 @@ def test_add_dialog_builds_a_usable_config(qapp, session, waterfront):
     labels = {label for _, label, _ in rebuilt.dataset.filter_fields()}
     assert {"lake_ft", "water_type", "zone"} <= labels
     assert rebuilt.dataset.unit_values("Lake frontage")[3] == 120.0
+
+
+def test_add_dialog_adds_a_unit_named_after_browsing_columns(qapp, session, waterfront, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    from land_painter.ui import data_sources
+
+    seen = {}
+
+    class Chooser(data_sources.AddUnitDialog):
+        def exec(self):
+            seen["columns"] = [self.columns.item(i).text() for i in range(self.columns.count())]
+            seen["taken"] = set(self._taken)
+            self.columns.setCurrentRow(seen["columns"].index("lake_ft"))
+            self.name.setText("Waterfront")
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(data_sources, "AddUnitDialog", Chooser)
+    dialog = data_sources.AddSourceDialog(session, waterfront, inspect(waterfront))
+    dialog._add_unit_clicked()
+    assert "lake_ft" in seen["columns"] and "key" not in seen["columns"]  # this file's numbers, not its key
+    assert "lake frontage" in seen["taken"]
+    assert dialog.unit_changes()["Waterfront"] == "lake_ft"
+    rebuilt = session.rebuild(dialog.build_config())
+    assert rebuilt.dataset.unit_values("Waterfront")[3] == 120.0

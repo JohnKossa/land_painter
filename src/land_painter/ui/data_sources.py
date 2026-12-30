@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -53,6 +52,7 @@ from .upload import (
     REVIEW_COLUMN,
     ROLE_LABELS,
     SEVERITY_COLORS,
+    AddUnitDialog,
     category_combo,
     show_characteristics,
 )
@@ -187,10 +187,12 @@ class AddSourceDialog(QDialog):
         key = self.key.currentText()
         return {c: kind for c, kind in self._info.columns.items() if kind in NUMERIC and c != key}
 
-    def _add_unit_row(self, name: str) -> None:
+    def _add_unit_row(self, name: str, column: str | None = None) -> None:
         combo = QComboBox()
         self._unit_combos[name] = combo
         self._fill_unit_combo(name, combo)
+        if column is not None and combo.findData(column) >= 0:
+            combo.setCurrentIndex(combo.findData(column))
         self._units_form.addRow(f"{name}:", combo)
 
     def _fill_unit_combo(self, name: str, combo: QComboBox) -> None:
@@ -209,14 +211,10 @@ class AddSourceDialog(QDialog):
         combo.blockSignals(False)
 
     def _add_unit_clicked(self) -> None:
-        name, ok = QInputDialog.getText(self, "Add unit of measure", "Unit name (e.g. Waterfront frontage):")
-        name = name.strip()
-        if not ok or not name:
-            return
-        if name in self._unit_combos:
-            QMessageBox.information(self, "Unit exists", f"There is already a unit named {name}.")
-            return
-        self._add_unit_row(name)
+        options = [(ColumnRef(self._path, column), column) for column in self._numeric_columns()]
+        dialog = AddUnitDialog(options, list(self._unit_combos), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._add_unit_row(dialog.unit_name(), dialog.ref().column)
 
     # --- Result -------------------------------------------------------------------------------
 

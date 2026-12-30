@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -212,6 +215,118 @@ class ColumnMultiPicker(QToolButton):
         chosen = [a.text() for a in self._actions if a.isChecked()]
         self.setText(" + ".join(chosen) if chosen else NONE_LABEL)
         self.changed.emit()
+
+
+class AddUnitDialog(QDialog):
+    """Name a new unit of measure and choose its column, side by side.
+
+    The columns can be searched and looked at (how many parcels have a value, the typical size)
+    before deciding what to call the unit; picking a column while the name is blank suggests the
+    column's name, which can then be edited.
+    """
+
+    def __init__(self, options: list[tuple[ColumnRef, str]], taken: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add unit of measure")
+        self.resize(480, 520)
+        self._taken = {name.lower() for name in taken}
+        self._autofilled = ""  # the name this dialog filled in, replaced while the user leaves it alone
+        self._summaries: dict[ColumnRef, str] = {}
+
+        self.name = QLineEdit()
+        self.name.setPlaceholderText('e.g. "Canal frontage"')
+        self.name.textChanged.connect(self._update)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter columns…")
+        self.search.textChanged.connect(self._filter)
+        self.columns = QListWidget()
+        for ref, label in options:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, ref)
+            self.columns.addItem(item)
+        self.columns.currentItemChanged.connect(self._column_chosen)
+        self.columns.itemDoubleClicked.connect(lambda _: self._accept_if_ready())
+        self.summary = QLabel("Choose the column that holds this unit's amount for each parcel.")
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet(f"color: {MUTED}")
+        self.problem = QLabel()
+        self.problem.setStyleSheet(f"color: {SEVERITY_COLORS[WARNING]}")
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self._accept_if_ready)
+        self.buttons.rejected.connect(self.reject)
+
+        form = QFormLayout()
+        form.addRow("Name:", self.name)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Column:"))
+        layout.addWidget(self.search)
+        layout.addWidget(self.columns, 1)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.problem)
+        layout.addWidget(self.buttons)
+        self.search.setFocus()
+        self._update()
+
+    def unit_name(self) -> str:
+        return self.name.text().strip()
+
+    def ref(self) -> ColumnRef | None:
+        item = self.columns.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None and not item.isHidden() else None
+
+    def _filter(self, text: str) -> None:
+        text = text.strip().lower()
+        for i in range(self.columns.count()):
+            item = self.columns.item(i)
+            item.setHidden(bool(text) and text not in item.text().lower())
+        self._update()
+
+    def _column_chosen(self, item: QListWidgetItem | None, _previous=None) -> None:
+        if item is None:
+            self._update()
+            return
+        ref = item.data(Qt.ItemDataRole.UserRole)
+        if ref not in self._summaries:
+            self._summaries[ref] = _column_summary(ref)
+        self.summary.setText(self._summaries[ref])
+        if not self.unit_name() or self.unit_name() == self._autofilled:
+            self._autofilled = ref.column
+            self.name.setText(ref.column)  # a starting point; edit it freely
+        self._update()
+
+    def _problem(self) -> str:
+        name = self.unit_name()
+        if name.lower() == "lot":
+            return "Lot is built in: every parcel is 1 lot."
+        if name.lower() in self._taken:
+            return f"There is already a unit named {name}."
+        return ""
+
+    def _update(self) -> None:
+        problem = self._problem()
+        self.problem.setText(problem)
+        self.problem.setVisible(bool(problem))
+        ready = bool(self.unit_name()) and not problem and self.ref() is not None
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(ready)
+
+    def _accept_if_ready(self) -> None:
+        if self.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled():
+            self.accept()
+
+
+def _column_summary(ref: ColumnRef) -> str:
+    """A line about a numeric column's values, to tell a frontage column from a look-alike."""
+    try:
+        values = read_columns(ref.file, [ref.column]).to_series().cast(pl.Float64, strict=False)
+    except Exception:  # noqa: BLE001 - the summary is a help, not a requirement
+        return f"{ref.column}: the values could not be read."
+    present = values.drop_nulls()
+    filled = present.filter(present != 0)
+    if filled.is_empty():
+        return f"{ref.column}: no parcel has a value other than zero ({len(values):,} rows)."
+    return (f"{ref.column}: a value other than zero on {len(filled):,} of {len(values):,} rows; "
+            f"typical {number(filled.median())}, largest {number(filled.max())}.")
 
 
 # --- Page 1: files and roles ---------------------------------------------------------------
@@ -536,17 +651,16 @@ class ColumnsPage(QWizardPage):
         if kind == BOOLEAN and "true" in values:
             self.vacant_value.setCurrentText("true")
 
-    def _add_unit_row(self, name: str) -> None:
+    def _add_unit_row(self, name: str, ref: ColumnRef | None = None) -> None:
         combo = ColumnCombo(self._unit_options, allow_none=True)
-        combo.set_ref(self._suggested(unit_field(name), self._unit_options))
+        combo.set_ref(ref or self._suggested(unit_field(name), self._unit_options))
         self.unit_combos[name] = combo
         self.units_form.insertRow(len(self.unit_combos) - 1, f"{name}:", combo)
 
     def _add_unit_clicked(self) -> None:
-        name, ok = QInputDialog.getText(self, "Add unit of measure", "Name (e.g. \"Canal frontage\"):")
-        name = name.strip()
-        if ok and name and name not in self.unit_combos and name.lower() != "lot":
-            self._add_unit_row(name)
+        dialog = AddUnitDialog(self._unit_options, list(self.unit_combos), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._add_unit_row(dialog.unit_name(), dialog.ref())
 
     def _restore(self, config: ImportConfig) -> None:
         """Re-apply earlier choices where the columns still exist."""
