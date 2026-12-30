@@ -203,7 +203,7 @@ def test_window_fills_in_a_slow_clustering_test_later(qapp, session, monkeypatch
     w.popup_dock.show()
     w._select(A)
     assert w.metrics_panel.spatial.text() == spatial_html(None, pending=True)
-    assert w.metrics_panel.title.text()  # the rest of the panel did not wait
+    assert w.metrics_panel.sales_info.text()  # the rest of the panel did not wait
     wait_for(qapp, lambda: not w._spatial_job.busy)
     expected = spatial_html(residual_autocorrelation(session, session.neighborhoods.assignment == A))
     assert w.metrics_panel.spatial.text() == expected

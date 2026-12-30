@@ -7,7 +7,6 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFormLayout,
-    QGroupBox,
     QHeaderView,
     QLabel,
     QScrollArea,
@@ -31,6 +30,7 @@ from ..metrics import (
 )
 from ..spatial import PERMUTATIONS, SIGNIFICANCE, WINDOW_DAYS, Autocorrelation, K, SpatialTest
 from .colors import BAD, GOOD, MUTED
+from .section import Section, SectionStack
 
 UNDEFINED = "Undefined"
 ROLL_COLUMN = 3  # evidence table column for the previous roll's land per unit
@@ -89,6 +89,12 @@ def spatial_html(test: SpatialTest | None, pending: bool = False) -> str:
     return "<br>".join(lines)
 
 
+def clustering_summary(test: SpatialTest | None) -> str:
+    """The clustering test for a collapsed section's title bar, or "" with nothing to report."""
+    rho = test.all_pairs.rho if test is not None and test.n_sales >= 3 else None
+    return "" if rho is None else f"clustering r {rho:.2f}"
+
+
 def ratio_html(study: RatioStudy) -> str:
     return (f"Median {colored('median', study.median, 3)} · COD {colored('cod', study.cod, 1)} · "
             f"PRD {colored('prd', study.prd, 3)} · PRB {colored('prb', study.prb, 3)}")
@@ -112,10 +118,7 @@ def banner_html(study: RatioStudy) -> str:
 class MetricsPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.title = QLabel()
-        self.title.setStyleSheet("font-weight: bold")
-        self.scope = QLabel()
-        self.scope.setWordWrap(True)
+        self.sales_info = QLabel()  # placed in the header, by the pop-up this panel is part of
 
         # One row per source of land values (the land tables, and the previous roll when mapped),
         # on the same vacant sales, so they compare head to head.
@@ -134,10 +137,10 @@ class MetricsPanel(QWidget):
             "head to head. Sales count only where that source has a land value.")
         self.ratio_note = QLabel()
         self.ratio_note.setStyleSheet(f"color: {MUTED}")
-        ratio_box = QGroupBox("Land ratio study (vacant sales)")
-        r_layout = QVBoxLayout(ratio_box)
+        r_layout = QVBoxLayout()
         r_layout.addWidget(self.ratio_table)
         r_layout.addWidget(self.ratio_note)
+        self.ratio_section = Section("Land ratio study", "neighborhood.ratio_study", r_layout)
 
         self.spread = QLabel()
         self.alloc_table = QLabel()
@@ -163,20 +166,27 @@ class MetricsPanel(QWidget):
         self.spatial.setToolTip(spatial_tip)
         spatial_label = QLabel("Clustering of sale ratios ⓘ:")
         spatial_label.setToolTip(spatial_tip)
-        tests = QGroupBox("Tests")
-        form = QFormLayout(tests)
+        form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.addRow("CHD:", self.spread)
         self.spread.setToolTip(
             "Coefficient of horizontal dispersion: COD of land value per unit (the land table's unit) across the "
             "neighborhood's parcels, sold or not. Measures whether similar land is valued alike.\n"
             f"Rule of thumb: ≤ {CHD_TARGET:g}, with {CHD_MIN_PARCELS}+ parcels.")
-        form.addRow(QLabel("Land allocation (share of total value that is land):"))
-        form.addRow("  from land table:", self.alloc_table)
-        form.addRow("  from vacant sales:", self.alloc_vacant)
-        form.addRow("  from improved sales:", self.alloc_sales)
-        form.addRow("Land value > sale price:", self.over_price)
         form.addRow(spatial_label, self.spatial)
+        self.uniformity_section = Section("Uniformity", "neighborhood.uniformity", form)
+        self._chd_summary = ""
+
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        note = QLabel("Share of total value that is land")
+        note.setStyleSheet(f"color: {MUTED}")
+        form.addRow(note)
+        form.addRow("From land table:", self.alloc_table)
+        form.addRow("From vacant sales:", self.alloc_vacant)
+        form.addRow("From improved sales:", self.alloc_sales)
+        form.addRow("Land value > sale price:", self.over_price)
+        self.allocation_section = Section("Land allocation", "neighborhood.allocation", form)
         for label in (self.spread, self.alloc_table, self.alloc_vacant, self.alloc_sales, self.over_price,
                       self.spatial):
             label.setWordWrap(True)
@@ -204,38 +214,35 @@ class MetricsPanel(QWidget):
             "Previous roll (when mapped) is a reference, not evidence, and isn't scored.")
         self.best = QLabel()
         self.best.setWordWrap(True)
-        evidence_box = QGroupBox("Evidence")
-        e_layout = QVBoxLayout(evidence_box)
+        e_layout = QVBoxLayout()
         e_layout.addWidget(self.evidence)
         e_layout.addWidget(self.best)
+        self.evidence_section = Section("Evidence", "neighborhood.evidence", e_layout)
 
         # Previous roll (shown only when roll land value is mapped)
         self.roll_change = QLabel()
         self.roll_movers = QLabel()
         self.roll_coverage = QLabel()
-        self.roll_box = QGroupBox("Change from previous roll")
-        self.roll_box.setToolTip(
-            "How far this neighborhood's land values moved from the previous roll's, parcel by parcel "
-            "(new ÷ roll − 1).\nHow well each matches the market is in the ratio study above.")
-        form = QFormLayout(self.roll_box)
+        form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.addRow("Change from roll:", self.roll_change)
         form.addRow("Big movers:", self.roll_movers)
         form.addRow("Not compared:", self.roll_coverage)
         for label in (self.roll_change, self.roll_movers, self.roll_coverage):
             label.setWordWrap(True)
-        self.roll_box.hide()
+        self.roll_section = Section("Change from previous roll", "neighborhood.roll_change", form)
+        self.roll_section.setToolTip(
+            "How far this neighborhood's land values moved from the previous roll's, parcel by parcel "
+            "(new ÷ roll − 1).\nHow well each matches the market is in the ratio study above.")
+        self.roll_section.hide()
 
-        body = QWidget()
-        layout = QVBoxLayout(body)
-        layout.addWidget(self.title)
-        layout.addWidget(self.scope)
-        layout.addWidget(ratio_box)
-        layout.addWidget(tests)
-        layout.addWidget(self.roll_box)
-        layout.addWidget(evidence_box, 1)
+        body = SectionStack()
+        for section in (self.ratio_section, self.uniformity_section, self.allocation_section, self.roll_section):
+            body.add(section)
+        body.add(self.evidence_section, 1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)  # the sections have their own outline
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # wrap text instead
         self.evidence.setMinimumHeight(130)
         scroll.setWidget(body)
@@ -246,26 +253,33 @@ class MetricsPanel(QWidget):
     def show_spatial(self, test: SpatialTest | None, pending: bool = False) -> None:
         """The clustering test on its own: it can arrive after the rest (see ``show_metrics``)."""
         self.spatial.setText(spatial_html(test, pending))
+        self.uniformity_section.set_summary(
+            " · ".join(filter(None, (self._chd_summary, "" if pending else clustering_summary(test)))))
 
-    def show_metrics(self, name: str, m: Metrics, table_unit: str | None, spatial: SpatialTest | None = None,
+    def show_metrics(self, m: Metrics, table_unit: str | None, spatial: SpatialTest | None = None,
                      spatial_pending: bool = False) -> None:
         """``spatial_pending``: the clustering test is still being worked out, and will be
         filled in with ``show_spatial``."""
-        self.title.setText(name)
-        self.scope.setText(f"{m.n_parcels:,} parcels directly in this neighborhood · {m.n_vacant:,} vacant and "
-                           f"{m.n_improved:,} improved sales (excluding disqualified)")
+        self.sales_info.setText(f"· {m.n_vacant:,} vacant and {m.n_improved:,} improved sales "
+                                "(excluding disqualified)")
         rows = [("Land tables", m.ratio)]
         if m.roll is not None:
             rows.append(("Previous roll", m.roll.roll_ratio))
         self._show_ratio_rows(rows)
-        self.ratio_note.setText("" if table_unit else "No land table in this neighborhood yet.")
-        self.ratio_note.setVisible(not table_unit)
+        self.ratio_note.setText("Vacant sales only" + ("" if table_unit
+                                                       else " · no land table in this neighborhood yet"))
+        self.ratio_section.set_summary(f"Median {fmt(m.ratio.median, 3)} · COD {fmt(m.ratio.cod, 1)} · "
+                                       f"PRD {fmt(m.ratio.prd, 3)}")
 
         unit = (m.spread_unit or "").lower()
         few = (f"  {span(f'(under {CHD_MIN_PARCELS}, unreliable)', BAD)}"
                if m.chd is not None and m.chd_n < CHD_MIN_PARCELS else "")
         self.spread.setText(f"{colored('chd', m.chd, 1)} of land value per {unit or 'unit'} "
                             f"({m.chd_n:,} parcels){few}")
+        self._chd_summary = f"CHD {fmt(m.chd, 1)}"
+        self.allocation_section.set_summary(" · ".join(
+            ([] if m.allocation_table is None else [f"{fmt(m.allocation_table, percent=True)} land"])
+            + ([f"{m.over_price:,} over price"] if m.over_price_checked else [])))
         if not m.has_cost and m.allocation_vacant is None:
             for label in (self.alloc_table, self.alloc_vacant, self.alloc_sales):
                 label.setText("Undefined (no depreciated cost mapped)")
@@ -295,6 +309,7 @@ class MetricsPanel(QWidget):
             if not e.covers:
                 self.evidence.item(r, COVERAGE_COLUMN).setForeground(QColor(BAD))
         self.evidence.setColumnHidden(ROLL_COLUMN, m.roll is None)
+        self.evidence_section.set_summary(f"Best unit: {m.best_unit or UNDEFINED}")
         w = m.weights
         if w.vacant_weight and w.improved_weight:
             basis = (f"vacant noise {fmt(w.vacant_noise, 1)}, improved noise {fmt(w.improved_noise, 1)}; "
@@ -308,10 +323,12 @@ class MetricsPanel(QWidget):
 
     def _show_roll(self, m: Metrics) -> None:
         r = m.roll
-        self.roll_box.setVisible(r is not None)
+        self.roll_section.setVisible(r is not None)
         if r is None:
             return
         self.roll_change.setText(roll_change_html(r))
+        self.roll_section.set_summary(
+            f"{signed(r.median_change)} median · {r.n_up + r.n_down:,} big movers" if r.n_compared else UNDEFINED)
         if r.n_compared:
             share = (r.n_up + r.n_down) / r.n_compared
             color = BAD if r.n_up or r.n_down else GOOD

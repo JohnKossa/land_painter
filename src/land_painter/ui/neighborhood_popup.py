@@ -1,4 +1,5 @@
-"""Neighborhood pop-up: name, rename/delete, land table editor, and metrics at a glance."""
+"""Neighborhood pop-up: a header (name, counts, rename/delete) over the sections of the land table
+editor and of the metrics."""
 
 from __future__ import annotations
 
@@ -35,9 +36,13 @@ class NeighborhoodPopup(QWidget):
         super().__init__(parent)
         self.session = session
         self.index = ROOT
-        self.name = QLabel()
-        self.name.setStyleSheet("font-size: 15px; font-weight: bold")
-        self.name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # The picker doubles as the window's heading: it shows the neighborhood's name.
+        font = land_panel.picker.font()
+        land_panel.picker.view().setFont(font)  # the list stays plain
+        font.setBold(True)
+        font.setPixelSize(15)
+        land_panel.picker.setFont(font)
+        land_panel.picker.setToolTip("The neighborhood shown. Pick another from the list, or type to search.")
         rename = QPushButton("Rename…")
         rename.clicked.connect(lambda: self.renameRequested.emit(self.index))
         split = QPushButton("Split by filter…")
@@ -49,11 +54,16 @@ class NeighborhoodPopup(QWidget):
         self.delete = QPushButton("Delete…")
         self.delete.clicked.connect(lambda: self.deleteRequested.emit(self.index))
         header = QHBoxLayout()
-        header.addWidget(self.name, 1)
+        header.addWidget(land_panel.picker, 1)
         header.addWidget(rename)
         header.addWidget(split)
         header.addWidget(self.merge)
         header.addWidget(self.delete)
+        counts = QHBoxLayout()
+        counts.setSpacing(4)
+        counts.addWidget(land_panel.info)
+        counts.addWidget(metrics_panel.sales_info)
+        counts.addStretch()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(land_panel)
@@ -62,12 +72,15 @@ class NeighborhoodPopup(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
         layout.addLayout(header)
+        layout.addLayout(counts)
         layout.addWidget(splitter, 1)
+        # After the buttons, so that it isn't focused (and typed into) when the window opens.
+        QWidget.setTabOrder(self.delete, land_panel.picker)
 
     def show_neighborhood(self, index: int) -> None:
         self.index = index
-        self.name.setText(self.session.neighborhoods.neighborhoods[index].name)
         self.delete.setEnabled(index != ROOT)
         self.delete.setToolTip("" if index != ROOT else "\"Everything\" cannot be deleted")
         self.merge.setEnabled(index != ROOT)

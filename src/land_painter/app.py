@@ -668,8 +668,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         test = prepared if isinstance(prepared, spatial.SpatialTest) else None
         if test is None and prepared.quick:
             test = spatial.run(prepared)
-        self.metrics_panel.show_metrics(model.neighborhoods[self.selected].name, metrics, unit, test,
-                                        spatial_pending=test is None)
+        self.metrics_panel.show_metrics(metrics, unit, test, spatial_pending=test is None)
         if test is None:
             self._spatial_job.start(lambda: spatial.run(prepared), self.metrics_panel.show_spatial)
 
