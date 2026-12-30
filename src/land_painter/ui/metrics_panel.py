@@ -22,6 +22,7 @@ from ..metrics import (
     CHD_MIN_PARCELS,
     CHD_TARGET,
     MIN_SALES,
+    MIN_UNIT_COVERAGE,
     Metrics,
     Range,
     RatioStudy,
@@ -33,6 +34,7 @@ from .colors import BAD, GOOD, MUTED
 
 UNDEFINED = "Undefined"
 ROLL_COLUMN = 3  # evidence table column for the previous roll's land per unit
+COVERAGE_COLUMN = 7  # evidence table column for the share of parcels with the unit
 
 
 def fmt(value: float | None, digits: int = 2, percent: bool = False) -> str:
@@ -179,13 +181,17 @@ class MetricsPanel(QWidget):
                       self.spatial):
             label.setWordWrap(True)
 
-        self.evidence = QTableWidget(0, 7)
+        self.evidence = QTableWidget(0, 8)
         self.evidence.setHorizontalHeaderLabels(["Unit", "Vacant sales: price per unit", "Cost residual per unit",
                                                  "Previous roll: land per unit", "Spread (vacant)",
-                                                 "Spread (improved)", "Score"])
+                                                 "Spread (improved)", "Score", "Parcels with it"])
         self.evidence.horizontalHeaderItem(ROLL_COLUMN).setToolTip(
             "The previous roll's land value per unit across this neighborhood's parcels. A reference for the "
             "rate, not market evidence: it doesn't count toward the score or the best unit.")
+        self.evidence.horizontalHeaderItem(COVERAGE_COLUMN).setToolTip(
+            f"Share of this neighborhood's parcels with a value above zero in the unit. A unit on under "
+            f"{MIN_UNIT_COVERAGE:.0%} of them can't be the best unit, however low its score: a land table on it "
+            f"would leave the rest without land value.")
         self.evidence.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.evidence.verticalHeader().setVisible(False)
         self.evidence.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -282,9 +288,12 @@ class MetricsPanel(QWidget):
             label = e.unit + ("  ★" if e.unit == m.best_unit else "") + ("  (table)" if e.unit == table_unit else "")
             improved = fmt(e.residual_spread, 1) + (f"  ({e.residuals_dropped:,} ≤ 0 left out)"
                                                     if e.residuals_dropped else "")
+            coverage = f"{e.coverage:.0%}" + ("" if e.covers else " (too few to suggest)")
             for c, text in enumerate([label, range_text(e.vacant), range_text(e.residual), range_text(e.roll),
-                                      fmt(e.vacant_spread, 1), improved, fmt(e.score, 1)]):
+                                      fmt(e.vacant_spread, 1), improved, fmt(e.score, 1), coverage]):
                 self.evidence.setItem(r, c, QTableWidgetItem(text))
+            if not e.covers:
+                self.evidence.item(r, COVERAGE_COLUMN).setForeground(QColor(BAD))
         self.evidence.setColumnHidden(ROLL_COLUMN, m.roll is None)
         w = m.weights
         if w.vacant_weight and w.improved_weight:
@@ -294,7 +303,8 @@ class MetricsPanel(QWidget):
             basis = f"{'vacant' if w.vacant_weight else 'improved'} sales only (the other group has under {MIN_SALES})"
         else:
             basis = f"needs {MIN_SALES}+ vacant or improved sales"
-        self.best.setText(f"★ Best unit (lowest precision-weighted spread): {m.best_unit or UNDEFINED} — {basis}")
+        self.best.setText(f"★ Best unit (lowest precision-weighted spread among units on at least "
+                          f"{MIN_UNIT_COVERAGE:.0%} of the parcels): {m.best_unit or UNDEFINED} — {basis}")
 
     def _show_roll(self, m: Metrics) -> None:
         r = m.roll

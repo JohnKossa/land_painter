@@ -192,6 +192,7 @@ def metrics(m: Metrics, table_unit: str | None, evidence: bool = True) -> dict:
                 "previous_roll_per_unit": value_range(e.roll),
                 "vacant_spread": e.vacant_spread, "improved_spread": e.residual_spread,
                 "residuals_left_out": e.residuals_dropped, "score": e.score,
+                "parcel_coverage": rounded(e.coverage, 3), "can_be_best": e.covers,
             } for e in m.evidence if e.vacant is not None or e.residual is not None or e.roll is not None],
             "weights": {"vacant_noise": weights.vacant_noise, "improved_noise": weights.improved_noise,
                         "vacant_weight": weights.vacant_weight, "improved_weight": weights.improved_weight},

@@ -42,7 +42,7 @@ import numpy as np
 
 from .data.config import ROLL_LAND
 from .land_table import FlatRate, LandTable, MarginalRate, components
-from .metrics import base_value_evidence, cod
+from .metrics import MIN_UNIT_COVERAGE, base_value_evidence, cod, unit_coverage
 
 MARKETS = ("vacant", "improved", "roll")
 MAX_BREAKPOINTS = 4  # every choice of breakpoints is tried, so the fit keeps to a few
@@ -280,6 +280,12 @@ class RollUnit:
     flat_cod: float | None  # COD of that ÷ the roll: how far the roll is from one rate
     fit: CurveFit | None  # the size curve nearest the roll; None for Lot, or with a problem
     problem: str | None = None
+    coverage: float = 1.0  # share of the neighborhoods' parcels with a value above zero in this unit
+
+    @property
+    def covers(self) -> bool:
+        """Whether enough parcels have this unit for it to be suggested (metrics.MIN_UNIT_COVERAGE)."""
+        return self.coverage >= MIN_UNIT_COVERAGE
 
     @property
     def cod(self) -> float | None:
@@ -290,12 +296,14 @@ class RollUnit:
 def replicate_roll(session, neighborhoods: list[int], breakpoints: int = 2) -> list[RollUnit]:
     """For each unit of measure, the rate and the size curve that come closest to the previous
     roll's land values over ``neighborhoods`` (sharing a shape, each at its own level), best
-    first. This describes the roll's unit and its curve and nothing more: no adjustment is
-    taken out and none is looked for, since any field tied to location would pass for one.
-    Empty when no roll land value is mapped."""
+    first. Units on too few of the parcels (``RollUnit.covers``) come after every unit that
+    covers them, however well they fit. This describes the roll's unit and its curve and
+    nothing more: no adjustment is taken out and none is looked for, since any field tied to
+    location would pass for one. Empty when no roll land value is mapped."""
     dataset = session.dataset
     if ROLL_LAND not in dataset.parcels.columns:
         return []
+    parcels = np.flatnonzero(np.isin(session.neighborhoods.assignment, neighborhoods))
     found = []
     for unit in dataset.unit_names():
         bare = LandTable(unit, FlatRate(0.0))  # no adjustments: the roll as it stands
@@ -314,4 +322,6 @@ def replicate_roll(session, neighborhoods: list[int], breakpoints: int = 2) -> l
             level[groups == g] = float(np.median(value[groups == g]))
         middle = float(np.median(level))
         found.append(RollUnit(unit, len(units), middle / float(np.median(units)), cod(level / value), None, fit))
-    return sorted(found, key=lambda r: (r.cod is None, r.cod if r.cod is not None else 0.0))
+    for r in found:
+        r.coverage = unit_coverage(dataset, r.unit, parcels)
+    return sorted(found, key=lambda r: (not r.covers, r.cod is None, r.cod if r.cod is not None else 0.0))

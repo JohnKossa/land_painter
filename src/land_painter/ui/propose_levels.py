@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 from .. import levels, size_fit
 from ..format import money
 from ..land_table import LandTable, MarginalRate
-from ..metrics import IMPROVED, VACANT, improved_land_ratios, ratio_studies
+from ..metrics import IMPROVED, MIN_UNIT_COVERAGE, VACANT, improved_land_ratios, ratio_studies
 from ..session import Session
 from .colors import BAD, MUTED
 from .metrics_panel import fmt, stat_color
@@ -435,7 +435,12 @@ class ProposeLevelsDialog(QDialog):
         best, others = usable[0], usable[1:]
         text = f"The roll is best reproduced per unit of {best.unit} (COD {best.cod:.1f} against the roll)"
         if others:
-            text += "; " + ", ".join(f"per {unit.unit} {unit.cod:.1f}" for unit in others)
+            text += "; " + ", ".join(f"per {unit.unit} {unit.cod:.1f}"
+                                     + ("" if unit.covers else f" (on only {unit.coverage:.0%} of the parcels)")
+                                     for unit in others)
+        if not best.covers:
+            text += (f". No unit on {MIN_UNIT_COVERAGE:.0%} of the parcels could reproduce the roll; this one is on "
+                     f"only {best.coverage:.0%}, so a table on it would leave many without land value")
         self.roll_note.setText(text + ". Nothing is taken out of the roll first, so this says the unit and the "
                                       "size curve and no more.")
 

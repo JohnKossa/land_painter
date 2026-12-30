@@ -157,6 +157,21 @@ def weighted_log_spread(groups: list[tuple[np.ndarray, float]]) -> float:
 # --- Neighborhood metrics ------------------------------------------------------------------
 
 
+# A unit of measure is only suggested when at least this share of the parcels has a value above
+# zero under it: a land table on a unit most parcels lack would leave most of them without land.
+# A field that sits on few parcels can still fit the few sales it is on very well, which is why
+# coverage is checked first and the spread only compared among the units that pass.
+MIN_UNIT_COVERAGE = 0.90
+
+
+def unit_coverage(dataset, unit: str, parcels: np.ndarray) -> float:
+    """Share of ``parcels`` with a value above zero in ``unit`` (1.0 when there are none)."""
+    if not len(parcels):
+        return 1.0
+    with np.errstate(invalid="ignore"):
+        return float((dataset.unit_values(unit)[parcels] > 0).mean())
+
+
 @dataclass
 class UnitEvidence:
     unit: str
@@ -167,6 +182,11 @@ class UnitEvidence:
     residuals_dropped: int = 0  # improved sales with a residual ≤ 0 (no log), left out of the spreads
     score: float | None = None  # precision-weighted spread of both groups, percent; lowest is best
     roll: Range | None = None  # previous roll land value / units across the parcels; a reference, not scored
+    coverage: float = 1.0  # share of the parcels with a value above zero; below MIN_UNIT_COVERAGE it isn't suggested
+
+    @property
+    def covers(self) -> bool:
+        return self.coverage >= MIN_UNIT_COVERAGE
 
 
 # Previous roll comparison. A parcel whose land value moved more than this
@@ -229,10 +249,12 @@ class Metrics:
 
 
 def _unit_evidence(dataset, sale_parcel, price, cost, vacant_sales: np.ndarray,
-                   improved_sales: np.ndarray) -> tuple[list[UnitEvidence], str | None, UnitWeights]:
+                   improved_sales: np.ndarray, parcels: np.ndarray) -> tuple[list[UnitEvidence], str | None,
+                                                                             UnitWeights]:
     """Evidence for every unit, the best unit, and the weights used to pick it.
 
-    Scoring: per group, the noise is the lowest log variance across units
+    Only units that cover MIN_UNIT_COVERAGE of ``parcels`` can be the best unit; the others
+    are still scored and shown. Scoring: per group, the noise is the lowest log variance across units
     (fixed per neighborhood, so all units are scored with the same weights);
     each sale is weighted by 1 / its group's noise; the score is the weighted
     spread of log(value per unit) of both groups around one shared mean. A
@@ -274,8 +296,9 @@ def _unit_evidence(dataset, sale_parcel, price, cost, vacant_sales: np.ndarray,
         score = weighted_log_spread(groups) if complete else None
         evidence.append(UnitEvidence(
             name, value_range(per_unit), value_range(residual) if cost is not None else None,
-            as_percent(v_var), as_percent(r_var), len(residual) - len(positive), score))
-    scored = [e for e in evidence if e.score is not None]
+            as_percent(v_var), as_percent(r_var), len(residual) - len(positive), score,
+            coverage=unit_coverage(dataset, name, parcels)))
+    scored = [e for e in evidence if e.score is not None and e.covers]
     best_unit = min(scored, key=lambda e: e.score).unit if scored else None
     return evidence, best_unit, weights
 
@@ -466,7 +489,8 @@ def compute(session, parcel_mask: np.ndarray, unit: str | None = None, land: np.
     parcels = np.flatnonzero(parcel_mask)
     sale_parcel, price, vacant_sales, improved_sales = _sales_arrays(session, parcel_mask)
 
-    evidence, best_unit, weights = _unit_evidence(dataset, sale_parcel, price, cost, vacant_sales, improved_sales)
+    evidence, best_unit, weights = _unit_evidence(dataset, sale_parcel, price, cost, vacant_sales, improved_sales,
+                                                  parcels)
     unit = unit or best_unit or LOT
 
     ratio = _vacant_ratio_study(land, sale_parcel, price, vacant_sales)

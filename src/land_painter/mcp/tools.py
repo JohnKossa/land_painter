@@ -47,6 +47,7 @@ from ..metrics import (
     CHD_MIN_PARCELS,
     KNOWN_GOOD_WEIGHT,
     MIN_SALES,
+    MIN_UNIT_COVERAGE,
     PerUnitFit,
     RateSolution,
     compute,
@@ -920,7 +921,11 @@ def get_metrics(ctx: Context, arguments: dict) -> dict:
     if m.chd is not None and m.chd_n < CHD_MIN_PARCELS:
         notes.append(f"CHD is over fewer than {CHD_MIN_PARCELS} parcels, so unreliable.")
     if m.best_unit is None:
-        notes.append(f"No best unit: it needs {MIN_SALES}+ vacant or improved sales.")
+        notes.append(f"No best unit: it needs {MIN_SALES}+ vacant or improved sales, under a unit on at least "
+                     f"{MIN_UNIT_COVERAGE:.0%} of the parcels.")
+    if thin := [e.unit for e in m.evidence if not e.covers]:
+        notes.append(f"Not eligible as the best unit (on under {MIN_UNIT_COVERAGE:.0%} of the parcels, so a table "
+                     f"on them would leave the rest without land value): {', '.join(thin)}.")
     return {"scope": _ref(ctx, index), "metrics": serialize.metrics(m, unit), "county_ratio_study": None,
             "notes": notes}
 
@@ -2298,9 +2303,13 @@ def propose_levels(ctx: Context, arguments: dict) -> dict:
                                                f"{size_fit.MAX_BREAKPOINTS} (default 2)")},
       result={"neighborhoods": INT,
               "problem": described(N_STR, "Why there is nothing to say"),
-              "best_unit": described(N_STR, "The unit that reproduces the roll most closely"),
+              "best_unit": described(N_STR, "The unit that reproduces the roll most closely, among units on "
+                                            f"at least {MIN_UNIT_COVERAGE:.0%} of the parcels (units on fewer "
+                                            "are listed last)"),
               "units": arr(obj({
                   "unit": STR, "parcels": INT, "problem": N_STR,
+                  "parcel_coverage": described(N_NUM, "Share of the neighborhoods' parcels with a value above "
+                                                      "zero in this unit"),
                   "cod": described(N_NUM, "How closely this unit reproduces the roll: the better of its curve "
                                           "and its one rate"),
                   "flat_rate": N_NUM, "flat_cod": N_NUM,
@@ -2321,7 +2330,8 @@ def replicate_roll(ctx: Context, arguments: dict) -> dict:
                 "problem": "No previous roll land value is mapped in this session."}
     best = found[0] if found[0].cod is not None else None
     return {"neighborhoods": len(indices), "problem": None, "best_unit": best.unit if best else None, "units": [{
-        "unit": r.unit, "parcels": r.n, "problem": r.problem if r.fit is None and r.flat_cod is None else None,
+        "unit": r.unit, "parcels": r.n, "parcel_coverage": serialize.rounded(r.coverage, 3),
+        "problem": r.problem if r.fit is None and r.flat_cod is None else None,
         "cod": serialize.rounded(r.cod, 2), "flat_rate": r.flat_rate, "flat_cod": serialize.rounded(r.flat_cod, 2),
         "rate": r.fit.rate.to_dict() if r.fit is not None else None,
         "curve_cod": serialize.rounded(r.fit.cod, 2) if r.fit is not None else None,

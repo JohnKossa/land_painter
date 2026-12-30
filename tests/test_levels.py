@@ -315,6 +315,21 @@ def test_replicate_roll(tmp_path):
         np.median(session.dataset.float_column("roll_land_value")[40:60] / session.dataset.unit_values("Size")[40:60]))
 
 
+def test_replicate_roll_puts_units_on_few_parcels_last(tmp_path, monkeypatch):
+    from land_painter import size_fit
+
+    session = make(tmp_path, noise=0.1, roll_error=0.05)
+    real = size_fit.unit_coverage
+    monkeypatch.setattr(size_fit, "unit_coverage",  # pretend Size is blank on most parcels
+                        lambda dataset, unit, parcels: 0.5 if unit == "Size" else real(dataset, unit, parcels))
+    found = size_fit.replicate_roll(session, ALL, breakpoints=1)
+    assert [(r.unit, r.covers) for r in found] == [("Lot", True), ("Size", False)]
+    assert found[1].cod < found[0].cod  # Size still fits the roll better; it just can't be suggested
+    result = run(session, "replicate_roll", neighborhoods=ALL, breakpoints=1)
+    assert result["best_unit"] == "Lot"
+    assert {u["unit"]: u["parcel_coverage"] for u in result["units"]} == {"Lot": 1.0, "Size": 0.5}
+
+
 def test_replicate_roll_without_a_roll(tmp_path):
     session = make(tmp_path, noise=0.1, roll_error=0.0, roll=False)
     result = run(session, "replicate_roll", neighborhoods=ALL)

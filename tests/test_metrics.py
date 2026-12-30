@@ -223,6 +223,49 @@ def test_unit_score_from_improved_sales_alone(market):
         assert e.score == pytest.approx(e.residual_spread)
 
 
+def test_a_unit_on_few_parcels_is_not_the_best_unit_however_well_it_fits(tmp_path):
+    """A field present only on the sold parcels can fit their prices perfectly; a land table on
+    it would still leave every other parcel without land value."""
+    from land_painter.metrics import MIN_UNIT_COVERAGE
+
+    sold, extra = len(V_AREA) + len(I_AREA), 20
+    gdf = synthetic.make_parcels(sold + extra)
+    prices = [10 * a * k for a, k in zip(V_AREA, V_NOISE)] + [COST + 10 * a * k for a, k in zip(I_AREA, I_NOISE)]
+    gdf["area"] = V_AREA + I_AREA + [300.0] * extra
+    gdf["cost"] = [0.0] * len(V_AREA) + [COST] * len(I_AREA) + [COST] * extra
+    # Exactly a tenth of each sale's land: a flawless fit, on the sold parcels only.
+    gdf["canal"] = [p / 10 for p in prices[:len(V_AREA)]] + [(p - COST) / 10 for p in prices[len(V_AREA):]] \
+        + [0.0] * extra
+    parcels = tmp_path / "parcels.parquet"
+    gdf.to_parquet(parcels)
+    rows = ["key,price,date,vacant"] + [f"P{i},{p},2024-01-01,{'Y' if i < len(V_AREA) else 'N'}"
+                                        for i, p in enumerate(prices)]
+    sales = tmp_path / "sales.csv"
+    sales.write_text("\n".join(rows) + "\n")
+    config = parcel_only_config(inspect(parcels))
+    p = config.parcel_file
+    config.files.append(FileSpec(str(sales), [ROLE_SALES]))
+    config.sales = SalesMapping("key", "price", "date", "vacant", ["Y"])
+    config.units = {"Area": ColumnRef(p, "area"), "Canal frontage": ColumnRef(p, "canal")}
+    config.depreciated_cost = [ColumnRef(p, "cost")]
+    session = Session.new(build_dataset(config))
+
+    m = compute(session, everything(session))
+    by_unit = {e.unit: e for e in m.evidence}
+    canal, area = by_unit["Canal frontage"], by_unit["Area"]
+    assert canal.coverage == pytest.approx(sold / (sold + extra)) and not canal.covers
+    assert area.coverage == 1.0 and by_unit["Lot"].covers
+    assert canal.score < area.score  # the better fit...
+    assert m.best_unit == "Area"  # ...but on too few parcels to suggest
+
+    # Over just the sold parcels it covers them all, and wins on its fit.
+    only_sold = np.zeros(sold + extra, dtype=bool)
+    only_sold[:sold] = True
+    m = compute(session, only_sold)
+    assert {e.unit: e for e in m.evidence}["Canal frontage"].coverage >= MIN_UNIT_COVERAGE
+    assert m.best_unit == "Canal frontage"
+
+
 def test_level_gap_between_groups_counts_against_a_unit():
     from land_painter.metrics import weighted_log_spread
     same = weighted_log_spread([(np.array([9.0, 10.0, 11.0]), 1.0), (np.array([9.0, 10.0, 11.0]), 1.0)])
