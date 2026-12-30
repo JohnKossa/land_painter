@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -95,6 +96,8 @@ class MainWindow(SessionFilesMixin, QMainWindow):
     def __init__(self, session: Session):
         super().__init__()
         self.resize(1400, 900)
+        # Panels that share a place have their tabs on top, as everywhere; Qt puts them below by default.
+        self.setTabPosition(Qt.DockWidgetArea.AllDockWidgetAreas, QTabWidget.TabPosition.North)
 
         self.session = session
         self.layer = session.layer

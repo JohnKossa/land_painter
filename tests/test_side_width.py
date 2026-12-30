@@ -15,7 +15,7 @@ def settle(app):
 def test_the_sales_filters_wrap_and_both_tabs_share_a_remembered_width(qapp, session):  # noqa: F811
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QBoxLayout
+    from PySide6.QtWidgets import QBoxLayout, QTabBar
     from test_section import send_move
 
     from land_painter.app import MainWindow
@@ -44,6 +44,9 @@ def test_the_sales_filters_wrap_and_both_tabs_share_a_remembered_width(qapp, ses
     assert given < before and abs(given - needed) <= 3 and load_width("sales_compare") == given
     assert sales.filters.direction() != wide
     assert sales.show_on_map.geometry().right() <= sales.width()
+
+    tabs = next(b for b in w.findChildren(QTabBar) if [b.tabText(i) for i in range(b.count())] == ["Sales", "Compare"])
+    assert tabs.geometry().bottom() <= w.sales_dock.geometry().top()  # on top
 
     w.compare_dock.raise_()
     settle(qapp)
