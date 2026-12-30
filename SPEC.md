@@ -91,7 +91,7 @@ The application must not hard-code assumptions about the shape of the input data
 
 * A single file may fill several roles (e.g. one "universe" file supplying parcel geometry, characteristics, and cost values).
 * The user maps columns to roles: parcel key, geometry, sale price (time-adjusted), sale date, vacant/improved indicator, replacement cost, depreciated cost, and each unit of measure. Where a role could reasonably combine several columns (e.g. building cost plus outbuilding cost), the user decides.
-* The application may *suggest* mappings (e.g. by column name), but the user confirms them.
+* The application may *suggest* mappings (e.g. by column name), but the user confirms them. Which value marks a vacant sale is suggested only when it is plain (e.g. "Vacant", or "Y" in a column named for vacant sales); otherwise the user must choose it before continuing.
 * The review shows summary statistics for mapped columns and flags suspect values for the user to decide on, rather than silently fixing them: keys that don't match across files, zero or negative values in unit-of-measure columns, implausible outliers or sentinel values, and nulls.
 
 After upload, the application parses the files and lets the user reconcile the data:
