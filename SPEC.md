@@ -242,6 +242,7 @@ A dock tab beside Sales that compares one attribute's distribution across the ne
   * Combined groups ("+ sub-neighborhoods", "Rest of …") appear as ⊕ entries above the tree. They're rebuilt from the current tree on every change, so they follow renames and reassignments, and they're dropped if their neighborhood is deleted. Clear removes them.
 * **Map linking:** clicking a bar shows its parcels on the map. For a sales row, these are the sold parcels. Clicking a row's label shows all of that group's parcels. Shown parcels are drawn near-opaque and every other parcel fades; there's no outline-only mode, so a scattered set stays visible at county zoom. The clicked bar gets a ring, and a row's label goes bold. A strip above the chart says what's on the map, with **Zoom to** (fit the map to those parcels) and **Clear map**. Clicking the same bar again also clears. The highlight clears when the comparison changes (new bins), or when the tab is hidden. A bar's parcels use the same bin assignment as its count (one shared function), so the two always agree.
 * It recomputes when land values, neighborhoods or sale flags change, but only while the tab is visible.
+* Tabs that switch a whole panel, such as Sales and Compare, are always above it.
 * **Layout:** the attribute, what to compare and the log scale stay at the top. Below them are the sections Neighborhoods, Distribution, Summary and How different?, on a section board as in the Neighborhood panel: one column or two by width, collapsible, movable, and remembered.
 
 ## Interface
@@ -278,6 +279,8 @@ User actions (boundary changes, land table edits, sale flags, reconciliation cho
 
 * The session file (`.lpsession`) is a SQLite database holding the action journal and references to the input files; inputs are not copied into it. Opening a session reloads the inputs and replays the journal.
 * A fingerprint of the parcel keys is stored; opening a session against a different or modified parcel file is refused. Likewise for the sales (key, price, date of every sale), since sale flags are tied to specific sales. If an input file has moved, the app looks beside the session file, then asks the user to locate it.
+* The app starts with a window of recent sessions (the last 10 opened or saved), with New session and Open. With none, it is skipped and the upload wizard opens. File > Open Recent lists them too. A session whose file is gone is marked and can be taken off the list; taking one off never deletes a file. Cancelling the wizard, or a session that fails to open, comes back to the start window.
+* File dialogs open in the folder last used for that kind of file: sessions, data, or exports. These and the recent sessions are remembered per computer.
 * A new session is unsaved until "Save As". After that, every action is written to the file as it happens.
 * Undo/redo is linear: a new action after an undo discards the redo history. Undo history survives closing and reopening the session.
 

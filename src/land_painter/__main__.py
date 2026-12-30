@@ -1,6 +1,6 @@
 """Entry point.
 
-    python -m land_painter                      # upload wizard
+    python -m land_painter                      # recent sessions, or the upload wizard if there are none
     python -m land_painter data1.parquet ...    # upload wizard with these files added
     python -m land_painter my.lpsession         # open a session
     python -m land_painter parcels.parquet --selftest   # parcel-only session, timed lasso/undo/redo
@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     apply_startup_flags()  # engine flags can only be given before the application exists
     app = QApplication(sys.argv[:1])
 
-    from .app import new_session, open_session, show_window  # after QApplication exists
+    from .app import new_session, open_session, show_window, start  # after QApplication exists
     from .session import SESSION_SUFFIX, Session
 
     t0 = time.perf_counter()
@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     elif len(args.paths) == 1 and args.paths[0].lower().endswith(SESSION_SUFFIX):
         session = open_session(args.paths[0])
     else:
-        session = new_session(files=args.paths)
+        session = new_session(files=args.paths) if args.paths else start()
     if session is None:
         return 1
     load_ms = (time.perf_counter() - t0) * 1000

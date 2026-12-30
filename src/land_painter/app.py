@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +32,7 @@ from .map import renderer as map_renderer
 from .neighborhoods import ROOT
 from .sales import DISQUALIFIED, KNOWN_GOOD, UNFLAGGED, sale_land_ratios, sale_shapes
 from .session import Session, SessionError, read_config, relocate_inputs
+from .ui import recent
 from .ui.colors import ratio_colors
 from .ui.map_controller import MapController, versioned
 from .ui.sales_pane import COLOR_BY_RATIO, COLOR_BY_RATIO_REL
@@ -51,6 +53,26 @@ def show_window(session: Session) -> MainWindow:
     _windows.append(window)
     window.show()
     return window
+
+
+def start() -> Session | None:
+    """What the app opens when it is started without files: a recent session, one from a file or
+    a new one, as chosen in the start window; without recent sessions, a new one. Giving up on the
+    chosen way comes back to the window. None when that is closed."""
+    from .ui.start_window import StartWindow
+
+    if not recent.load():
+        return new_session()
+    while True:
+        window = StartWindow()
+        chosen = window.exec()
+        path = window.path
+        window.deleteLater()
+        if not chosen:
+            return None
+        session = open_session(path) if path else new_session()
+        if session is not None:
+            return session
 
 
 def new_session(parent=None, files: list[str] | None = None) -> Session | None:
@@ -77,16 +99,21 @@ def open_session(path: str, parent=None) -> Session | None:
     def locate(missing: Path) -> Path | None:
         QMessageBox.information(parent, "Input file not found",
                                 f"Could not find {missing}.\nPlease locate it (it may have been moved or renamed).")
-        chosen = QFileDialog.getOpenFileName(parent, f"Locate {missing.name}", "", FILE_FILTER)[0]
+        chosen = QFileDialog.getOpenFileName(parent, f"Locate {missing.name}", recent.folder(recent.DATA),
+                                             FILE_FILTER)[0]
+        if chosen:
+            recent.remember_folder(recent.DATA, chosen)
         return Path(chosen) if chosen else None
 
     try:
         config = read_config(path)
         relocate_inputs(config, path, locate)
-        return run_with_progress(parent, "Opening session…", lambda: Session.open(path, config))
+        session = run_with_progress(parent, "Opening session…", lambda: Session.open(path, config))
     except (SessionError, DataError, ValueError, OSError) as exc:
         QMessageBox.critical(parent, "Could not open session", str(exc))
         return None
+    recent.add(path, session.layer.n_parcels)
+    return session
 
 
 class MainWindow(SessionFilesMixin, QMainWindow):
@@ -95,6 +122,8 @@ class MainWindow(SessionFilesMixin, QMainWindow):
     def __init__(self, session: Session):
         super().__init__()
         self.resize(1400, 900)
+        # Panels that share a place have their tabs on top, as everywhere; Qt puts them below by default.
+        self.setTabPosition(Qt.DockWidgetArea.AllDockWidgetAreas, QTabWidget.TabPosition.North)
 
         self.session = session
         self.layer = session.layer
@@ -165,6 +194,9 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         file_menu = self.menuBar().addMenu("&File")
         action(file_menu, "&New Session…", self._new_session, QKeySequence.StandardKey.New)
         action(file_menu, "&Open Session…", self._open_session, QKeySequence.StandardKey.Open)
+        self.recent_menu = file_menu.addMenu("Open &Recent")
+        self.recent_menu.setToolTipsVisible(True)
+        self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
         action(file_menu, "&Save Session", self._save, QKeySequence.StandardKey.Save)
         action(file_menu, "Save Session &As…", self._save_as, QKeySequence.StandardKey.SaveAs)
         file_menu.addSeparator()

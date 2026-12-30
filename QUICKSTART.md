@@ -66,7 +66,8 @@ won't need to run this again unless the app is updated.
 uv run land-painter
 ```
 
-The **upload wizard** opens. Point it at your parcel geometry file and your CSVs (vacant sales,
+The first time, the **upload wizard** opens. (Once you have saved a session, the app starts with a
+list of your recent sessions instead; choose **New session…** there to get the wizard.) Point it at your parcel geometry file and your CSVs (vacant sales,
 improved sales, characteristics, cost values), then follow the on-screen steps to confirm what
 each column means. From there you're in the map.
 
@@ -100,8 +101,9 @@ To change it, use **View > Basemap**:
 
 ## Opening a saved session
 
-Land Painter saves your work in a `.lpsession` file. To reopen one, either use **File → Open
-Session** inside the app, or point to it when you start:
+Land Painter saves your work in a `.lpsession` file. To reopen one, pick it from the
+list of recent sessions when the app starts, or use **File → Open Recent** or **File → Open
+Session** inside the app. You can also point to it when you start:
 
 ```powershell
 uv run land-painter "C:\path\to\my-work.lpsession"

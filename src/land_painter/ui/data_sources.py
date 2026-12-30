@@ -45,6 +45,7 @@ from ..data.config import (
 from ..data.review import ERROR, ColumnProfile, KeyMatch, match_attribute_keys, profile_file
 from ..data.sources import FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect
 from ..session import Session
+from . import recent
 from .colors import themed
 from .upload import (
     CATEGORY_TIP,
@@ -355,9 +356,10 @@ class DataSourcesDialog(QDialog):
             dialog.deleteLater()
 
     def _inspect(self, title: str) -> tuple[str, SourceInfo] | None:
-        path = QFileDialog.getOpenFileName(self, title, "", FILE_FILTER)[0]
+        path = QFileDialog.getOpenFileName(self, title, recent.folder(recent.DATA), FILE_FILTER)[0]
         if not path:
             return None
+        recent.remember_folder(recent.DATA, path)
         path = str(Path(path).resolve())
         try:
             return path, inspect(path)
