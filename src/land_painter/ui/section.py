@@ -154,6 +154,7 @@ class SectionTitle(QAbstractButton):
         super().__init__(parent)
         self.summary = ""
         self.warns = False  # the summary is a warning
+        self.status: tuple[str, str | None] = ("", None)  # said while open, and its color
         self.movable = False
         self._pressed: QPoint | None = None  # where a press that may become a drag began
         self._dragging = False
@@ -254,28 +255,34 @@ class SectionTitle(QAbstractButton):
         painter.drawText(text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
         if self.summary and not self.isChecked():
             text.setLeft(text.left() + self.fontMetrics().horizontalAdvance(self.text()) + 2 * PAD)
-            self._paint_summary(painter, text, QColor(themed(BAD)) if self.warns else blend(ink, window, 0.25))
+            color = QColor(themed(BAD)) if self.warns else blend(ink, window, 0.25)
+            self._paint_right(painter, text, self.summary, color, self.warns)
+        elif self.status[0] and self.isChecked():
+            text.setLeft(text.left() + self.fontMetrics().horizontalAdvance(self.text()) + 2 * PAD)
+            said, color = self.status
+            shade = QColor(themed(color)) if color else blend(ink, window, 0.25)
+            self._paint_right(painter, text, said, shade, bool(color))
         if self.hasFocus():
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(palette.color(QPalette.ColorRole.Highlight))
             painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
-    def _paint_summary(self, painter: QPainter, space: QRect, color: QColor) -> None:
+    def _paint_right(self, painter: QPainter, space: QRect, said: str, color: QColor, bold: bool) -> None:
         font = self.font()
-        font.setBold(self.warns)
+        font.setBold(bold)
         painter.setFont(font)
         painter.setPen(color)
-        text = painter.fontMetrics().elidedText(self.summary, Qt.TextElideMode.ElideRight, space.width())
+        text = painter.fontMetrics().elidedText(said, Qt.TextElideMode.ElideRight, space.width())
         painter.drawText(space, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text)
 
 
 class Section(QWidget):
     """A title bar over ``content``. ``key`` names it in the saved settings, so it must be
     unique in the app and stay the same if the title changes. One that ``starts_collapsed`` is
-    so until the user opens it."""
+    so until the user opens it. Without a ``key`` it starts open and nothing is saved."""
 
-    def __init__(self, title: str, key: str, content: QLayout, parent=None, starts_collapsed: bool = False):
+    def __init__(self, title: str, key: str | None, content: QLayout, parent=None, starts_collapsed: bool = False):
         super().__init__(parent)
         self.key = key
         self._starts_collapsed = starts_collapsed
@@ -290,6 +297,8 @@ class Section(QWidget):
         layout.addWidget(self.body, 1)
         self._open_policy = self.sizePolicy()
         self.title.toggled.connect(self._show_state)
+        if key is None:
+            return
         self.title.clicked.connect(self._save)  # the user's doing only
         self.set_collapsed(key not in load_expanded() if starts_collapsed else key in load_collapsed())
 
@@ -317,6 +326,12 @@ class Section(QWidget):
         if (text, warns) != (self.title.summary, self.title.warns):
             self.title.summary, self.title.warns = text, warns
             self.title.setAccessibleDescription(text)
+            self.title.update()
+
+    def set_status(self, text: str, color: str | None = None) -> None:
+        """What the title bar says while the section is open, for one with something to do in it."""
+        if (text, color) != self.title.status:
+            self.title.status = (text, color)
             self.title.update()
 
     def _show_state(self, is_open: bool) -> None:

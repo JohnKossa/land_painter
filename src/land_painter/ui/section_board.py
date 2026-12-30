@@ -23,7 +23,12 @@ SCROLL_TICK_MS = 25
 
 class WheelGuard(QObject):
     """Keeps the wheel from changing the inputs it watches unless they have focus, so that
-    scrolling a column with the cursor over one scrolls the column instead."""
+    scrolling a column with the cursor over one scrolls the column instead. ``always`` is for
+    where that would go unnoticed: the wheel then never changes them, focus or not."""
+
+    def __init__(self, parent=None, always: bool = False):
+        super().__init__(parent)
+        self._always = always
 
     def watch(self, *inputs: QWidget) -> None:
         for w in inputs:
@@ -31,7 +36,7 @@ class WheelGuard(QObject):
             w.installEventFilter(self)
 
     def eventFilter(self, watched, event) -> bool:
-        if event.type() == QEvent.Type.Wheel and not watched.hasFocus():
+        if event.type() == QEvent.Type.Wheel and (self._always or not watched.hasFocus()):
             event.ignore()  # goes on to the parent
             return True
         return super().eventFilter(watched, event)

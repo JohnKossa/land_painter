@@ -11,7 +11,7 @@ from pathlib import Path
 
 import polars as pl
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QBrush, QColor
+from PySide6.QtGui import QAction, QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -32,7 +31,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -95,9 +93,12 @@ from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo
 from ..format import number
 from . import recent
 from .colors import AMBER, GREEN, MUTED, RED, themed
+from .section_board import WheelGuard
+from .section_checks import SectionChecks
 from .tasks import run_with_progress
 
 NONE_LABEL = "(none)"
+CHOOSE_LABEL = "Choose a column"  # for one that can't be left out
 ROLE_LABELS = {ROLE_PARCELS: "Parcel geometry", ROLE_SALES: "Sales", ROLE_ATTRIBUTES: "Parcel attributes"}
 KIND_LABELS = {"continuous": "Continuous", "categorical": "Categorical", "boolean": "Yes/No",
                "date": "Date", "unused": "Not used"}
@@ -162,14 +163,35 @@ def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kin
 # --- Small widgets ---------------------------------------------------------------------
 
 
-class ColumnCombo(QComboBox):
-    """Choose one column; item data is a ColumnRef (or None)."""
+class ChoiceCombo(QComboBox):
+    """A choice that can be outlined as still to be made. The outline is drawn over the box: a
+    style sheet would cost it the look of the system's own."""
 
-    def __init__(self, options: list[tuple[ColumnRef, str]], allow_none: bool = False, parent=None):
+    needed = False
+
+    def set_needed(self, needed: bool) -> None:
+        if needed != self.needed:
+            self.needed = needed
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self.needed:
+            painter = QPainter(self)
+            painter.setPen(QPen(QColor(themed(AMBER)), 2))
+            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+
+
+class ColumnCombo(ChoiceCombo):
+    """Choose one column; item data is a ColumnRef (or None). One that is ``required`` starts
+    with none chosen, never just the first, which would look like a choice somebody made."""
+
+    def __init__(self, options: list[tuple[ColumnRef, str]], allow_none: bool = False, required: bool = False,
+                 parent=None):
         super().__init__(parent)
         self.setMinimumWidth(260)
-        if allow_none:
-            self.addItem(NONE_LABEL, None)
+        if required or allow_none:
+            self.addItem(CHOOSE_LABEL if required else NONE_LABEL, None)
         for ref, label in options:
             self.addItem(label, ref)
 
@@ -182,6 +204,11 @@ class ColumnCombo(QComboBox):
                 self.setCurrentIndex(i)
                 return
         self.setCurrentIndex(0 if self.count() else -1)
+
+    def keep(self, ref: ColumnRef) -> None:
+        """Choose ``ref`` if it is offered, and otherwise leave the choice as it is."""
+        if any(self.itemData(i) == ref for i in range(self.count())):
+            self.set_ref(ref)
 
 
 class ColumnMultiPicker(QToolButton):
@@ -323,6 +350,17 @@ def unit_name_problem(name: str, others: list[str]) -> str:
     if name.lower() in {other.lower() for other in others}:
         return f"There is already a unit named {name}."
     return ""
+
+
+def _muted(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setStyleSheet(f"color: {themed(MUTED)}")
+    return label
+
+
+def _columns(combos) -> str:
+    return ", ".join(combo.ref().column for combo in combos if combo.ref() is not None) or "none"
 
 
 class UnitList(QWidget):
@@ -582,11 +620,14 @@ class ColumnsPage(QWizardPage):
         self._wizard = wizard
         self._built_for: list | None = None
         self.setTitle("What the columns mean")
-        self.setSubTitle("Choices are pre-filled from column names where possible. Please check each one.")
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
+        self.setSubTitle("Choices are pre-filled from column names where possible. Check each section, and click "
+                         "Looks right when it is.")
+        self._wheel = WheelGuard(self, always=True)
+        self.checks = SectionChecks()
+        self.checks.changed.connect(self.completeChanged)
+        self.completeChanged.connect(self._show_state)
         layout = QVBoxLayout(self)
-        layout.addWidget(self._scroll)
+        layout.addWidget(self.checks)
 
     # Options ---------------------------------------------------------------------------
 
@@ -629,119 +670,148 @@ class ColumnsPage(QWizardPage):
         self._built_for = signature
         previous = self._wizard.config  # choices made before going back and changing files
 
-        body = QWidget()
-        layout = QVBoxLayout(body)
+        self.checks.clear()
+        self._labels: list[QLabel] = []
         numeric = (*NUMERIC, TEXT)
         parcel_file = next(s.path for s in specs if ROLE_PARCELS in s.roles)
-        sales_file = next((s.path for s in specs if ROLE_SALES in s.roles), None)
+        self.sales_file = next((s.path for s in specs if ROLE_SALES in s.roles), None)
 
         # Keys
-        keys = QGroupBox("Parcel keys")
-        form = QFormLayout(keys)
-        self.parcel_key = ColumnCombo(self._file_options(parcel_file, (TEXT, *NUMERIC)))
-        self.parcel_key.set_ref(self._suggested("key", self._file_options(parcel_file, (TEXT, *NUMERIC))))
-        form.addRow(f"Key in {_name(parcel_file)}:", self.parcel_key)
-        self.attribute_keys: dict[str, ColumnCombo] = {}
-        for path in self._parcel_level_files()[1:]:
+        form = QFormLayout()
+        self.keys: dict[str, ColumnCombo] = {}  # by file, the parcel file first
+        for path in self._parcel_level_files():
             options = self._file_options(path, (TEXT, *NUMERIC))
-            combo = ColumnCombo(options)
+            combo = self.keys[path] = ColumnCombo(options, required=True)
             combo.set_ref(self._suggested("key", options))
-            self.attribute_keys[path] = combo
-            form.addRow(f"Key in {_name(path)}:", combo)
-        layout.addWidget(keys)
+            self._row(form, f"Key in {_name(path)}:", combo)
+        self.parcel_key = self.keys[parcel_file]
+        self.attribute_keys = {path: combo for path, combo in self.keys.items() if path != parcel_file}
+        self.checks.add("Parcel keys", "Parcel keys", form, summary=lambda: _columns(self.keys.values()),
+                        needs=lambda: [(combo, f"choose the key in {_name(path)}") for path, combo in self.keys.items()
+                                       if combo.ref() is None])
 
         # Sales
-        self.sales_file = sales_file
-        if sales_file:
-            sales = QGroupBox(f"Sales ({_name(sales_file)})")
-            form = QFormLayout(sales)
+        self._sales_check = None
+        if self.sales_file:
+            form = QFormLayout()
             self.sale_key = self._sales_combo("key", (TEXT, *NUMERIC))
             self.sale_price = self._sales_combo(SALE_PRICE, numeric)
             self.sale_date = self._sales_combo(SALE_DATE, (DATE, TEXT, *NUMERIC))
             self.sale_vacant = self._sales_combo(SALE_VACANT, (BOOLEAN, TEXT, *NUMERIC))
-            self.vacant_value = QComboBox()
+            self.vacant_value = ChoiceCombo()
             self.vacant_value.setEditable(True)
             self.vacant_value.lineEdit().setPlaceholderText("Choose the value that means a vacant sale")
+            self._row(form, "Parcel key:", self.sale_key)
+            self._row(form, "Sale price (time-adjusted):", self.sale_price)
+            self._row(form, "Sale date:", self.sale_date)
+            self._row(form, "Vacant/improved indicator:", self.sale_vacant)
+            self._row(form, "Vacant when the value is:", self.vacant_value)
+            self._sales_check = self.checks.add(
+                "Sales", f"Sales ({_name(self.sales_file)})", form, needs=self._sales_needs,
+                summary=lambda: f"{_columns([self.sale_key, self.sale_price, self.sale_date, self.sale_vacant])} · "
+                                f"vacant is {self._vacant_text()}")
+            self._fill_vacant_values()
             self.vacant_value.editTextChanged.connect(self.completeChanged)
             self.sale_vacant.currentIndexChanged.connect(self._fill_vacant_values)
-            for combo in (self.sale_key, self.sale_price, self.sale_date, self.sale_vacant):
-                combo.currentIndexChanged.connect(self.completeChanged)
-            form.addRow("Parcel key:", self.sale_key)
-            form.addRow("Sale price (time-adjusted):", self.sale_price)
-            form.addRow("Sale date:", self.sale_date)
-            form.addRow("Vacant/improved indicator:", self.sale_vacant)
-            form.addRow("Counts as vacant when the value is:", self.vacant_value)
-            layout.addWidget(sales)
-            self._fill_vacant_values()
 
         # Costs
-        costs = QGroupBox("Improvement costs (building only, excluding land; several columns are summed)")
-        form = QFormLayout(costs)
+        form = QFormLayout()
         cost_options = self._parcel_options(numeric)
-        self.replacement = ColumnMultiPicker(cost_options)
-        self.depreciated = ColumnMultiPicker(cost_options)
-        for picker, field_id in ((self.replacement, REPLACEMENT_COST), (self.depreciated, DEPRECIATED_COST)):
-            suggestion = self._suggested(field_id, cost_options)
-            picker.set_refs([suggestion] if suggestion else [])
-        form.addRow("Replacement cost:", self.replacement)
-        form.addRow("Depreciated cost:", self.depreciated)
-        layout.addWidget(costs)
+        form.addRow(_muted("Building only, excluding land. Several columns are summed."))
+        self.replacement = self._picker(form, "Replacement cost:", REPLACEMENT_COST, cost_options)
+        self.depreciated = self._picker(form, "Depreciated cost:", DEPRECIATED_COST, cost_options)
+        self._add_pickers("Improvement costs", "Improvement costs", form, self.replacement, self.depreciated)
 
         # Current roll values
-        roll = QGroupBox("Current roll values (optional; several columns are summed)")
-        form = QFormLayout(roll)
-        self.roll_building = ColumnMultiPicker(cost_options)
-        self.roll_land = ColumnMultiPicker(cost_options)
-        for picker, field_id in ((self.roll_building, ROLL_BUILDING), (self.roll_land, ROLL_LAND)):
-            suggestion = self._suggested(field_id, cost_options)
-            picker.set_refs([suggestion] if suggestion else [])
-        form.addRow("Assessed building value:", self.roll_building)
-        form.addRow("Assessed land value:", self.roll_land)
-        note = QLabel("The existing assessment's split of value between building and land. Used only to audit "
-                      "that split (is location value booked as building?) and to compare the roll with your "
-                      "land tables; it never sets land values. The building audit compares against the "
-                      "depreciated cost above, so it's only meaningful if that cost is location-free (cost "
-                      "book only, no neighborhood or market factor).")
-        note.setWordWrap(True)
-        note.setStyleSheet(f"color: {themed(MUTED)}")
-        form.addRow(note)
-        layout.addWidget(roll)
+        form = QFormLayout()
+        form.addRow(_muted("Several columns are summed."))
+        self.roll_building = self._picker(form, "Assessed building value:", ROLL_BUILDING, cost_options)
+        self.roll_land = self._picker(form, "Assessed land value:", ROLL_LAND, cost_options)
+        form.addRow(_muted(
+            "The existing assessment's split of value between building and land. Used only to audit "
+            "that split (is location value booked as building?) and to compare the roll with your "
+            "land tables; it never sets land values. The building audit compares against the "
+            "depreciated cost above, so it's only meaningful if that cost is location-free (cost "
+            "book only, no neighborhood or market factor)."))
+        self._add_pickers("Current roll values", "Current roll values (optional)", form, self.roll_building,
+                          self.roll_land)
 
         # Units of measure
-        self.units_box = QGroupBox("Units of measure (lot is automatic: every parcel is 1 lot)")
-        units_layout = QVBoxLayout(self.units_box)
+        units = QVBoxLayout()
         self.unit_list = UnitList()
         self._unit_options = cost_options
         for name in DEFAULT_UNITS:
             self._add_unit_row(name)
+        self.unit_list.changed.connect(self.completeChanged)
         add_unit = QPushButton("Add another unit of measure…")
+        add_unit.setAutoDefault(False)
         add_unit.clicked.connect(self._add_unit_clicked)
-        units_note = QLabel("Click a unit's name to rename it; ✕ removes a unit you don't need.")
-        units_note.setStyleSheet(f"color: {themed(MUTED)}")
-        units_layout.addWidget(units_note)
-        units_layout.addWidget(self.unit_list)
-        units_layout.addWidget(add_unit, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.units_box)
+        units.addWidget(_muted("Lot is automatic: every parcel is 1 lot. Click a unit's name to rename it; ✕ removes "
+                               "a unit you don't need."))
+        units.addWidget(self.unit_list)
+        units.addWidget(add_unit, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.checks.add(
+            "Units of measure", "Units of measure (optional)", units,
+            blanks=lambda: sum(combo.ref() is None for combo in self.unit_combos.values()),
+            summary=lambda: ", ".join(n for n, combo in self.unit_combos.items() if combo.ref()) or "lot only")
 
         # Neighborhoods
-        nbhd = QGroupBox("Existing neighborhoods (optional)")
-        form = QFormLayout(nbhd)
+        form = QFormLayout()
         self.neighborhood = ColumnCombo(self._parcel_options((TEXT, *NUMERIC)), allow_none=True)
-        form.addRow("Import starting neighborhoods from:", self.neighborhood)
-        form.addRow(QLabel("Each distinct value becomes a neighborhood under \"Everything\"."))
-        layout.addWidget(nbhd)
-        layout.addStretch()
+        self._row(form, "Start from:", self.neighborhood)
+        form.addRow(_muted("Each distinct value becomes a neighborhood under \"Everything\"."))
+        self.checks.add("Existing neighborhoods", "Existing neighborhoods (optional)", form,
+                        blanks=lambda: int(self.neighborhood.ref() is None),
+                        summary=lambda: _columns([self.neighborhood]))
 
-        for combo in (self.parcel_key, *self.attribute_keys.values()):
-            combo.currentIndexChanged.connect(self.completeChanged)
+        widest = max(label.sizeHint().width() for label in self._labels)
+        for label in self._labels:  # so that the choices line up from one section to the next
+            label.setMinimumWidth(widest)
         if previous is not None:
             self._restore(previous)
-        self._scroll.setWidget(body)
+        for check in self.checks.checks:
+            check.checked = False  # the guesses are new, and so is what there is to check
+        self.checks.scroll.verticalScrollBar().setValue(0)
         self.completeChanged.emit()
+
+    def _row(self, form: QFormLayout, text: str, choice: QWidget) -> None:
+        label = QLabel(text)
+        self._labels.append(label)
+        form.addRow(label, choice)
+        self._wheel.watch(choice)
+        if isinstance(choice, ColumnCombo):
+            choice.currentIndexChanged.connect(self.completeChanged)
+
+    def _picker(self, form: QFormLayout, text: str, field_id: str, options) -> ColumnMultiPicker:
+        picker = ColumnMultiPicker(options)
+        suggestion = self._suggested(field_id, options)
+        picker.set_refs([suggestion] if suggestion else [])
+        picker.changed.connect(self.completeChanged)
+        self._row(form, text, picker)
+        return picker
+
+    def _add_pickers(self, name: str, title: str, form: QFormLayout, *pickers: ColumnMultiPicker) -> None:
+        self.checks.add(name, title, form, blanks=lambda: sum(not p.refs() for p in pickers),
+                        summary=lambda: ", ".join(p.text() for p in pickers if p.refs()) or "none")
+
+    def _sales_needs(self) -> list[tuple[QWidget, str]]:
+        needs = [(combo, f"choose the {what}") for combo, what in (
+            (self.sale_key, "sales file's parcel key"), (self.sale_price, "sale price"),
+            (self.sale_date, "sale date"), (self.sale_vacant, "vacant/improved indicator")) if combo.ref() is None]
+        if self.sale_vacant.ref() is not None and not self._vacant_text().strip():
+            needs.append((self.vacant_value, "choose the value that means vacant"))
+        return needs
+
+    def _show_state(self) -> None:
+        """Outline what must still be chosen, and say what is left to check."""
+        needed = [choice for check in self.checks.checks for choice, _ in check.needs()]
+        for choice in self.checks.findChildren(ChoiceCombo):
+            choice.set_needed(choice in needed)
+        self.checks.refresh()
 
     def _sales_combo(self, field_id: str, kinds) -> ColumnCombo:
         options = self._file_options(self.sales_file, kinds)
-        combo = ColumnCombo(options, allow_none=True)
+        combo = ColumnCombo(options, required=True)
         combo.set_ref(self._suggested(field_id, options))
         return combo
 
@@ -758,6 +828,9 @@ class ColumnsPage(QWizardPage):
         # Never just the first: a wrong one silently swaps vacant and improved sales.
         suggested = suggest_vacant_value(ref.column, values)
         self.vacant_value.setCurrentIndex(-1 if suggested is None else self._vacant_index(suggested))
+        if self._sales_check is not None:
+            self._sales_check.checked = False  # a new guess, not looked at yet
+        self.completeChanged.emit()
 
     def _vacant_index(self, value: str) -> int:
         return self.vacant_value.findText(value, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchCaseSensitive)
@@ -775,6 +848,8 @@ class ColumnsPage(QWizardPage):
     def _add_unit_row(self, name: str, ref: ColumnRef | None = None) -> None:
         combo = ColumnCombo(self._unit_options, allow_none=True)
         combo.set_ref(ref or self._suggested(unit_field(name), self._unit_options))
+        self._wheel.watch(combo)
+        combo.currentIndexChanged.connect(self.completeChanged)
         self.unit_list.add(name, combo)
 
     def _add_unit_clicked(self) -> None:
@@ -784,6 +859,10 @@ class ColumnsPage(QWizardPage):
 
     def _restore(self, config: ImportConfig) -> None:
         """Re-apply earlier choices where the columns still exist."""
+        for path, combo in self.keys.items():
+            earlier = config.parcel_key if path == config.parcel_file else config.attribute_keys.get(path)
+            if earlier is not None:
+                combo.keep(ColumnRef(path, earlier))
         self.replacement.set_refs(config.replacement_cost)
         self.depreciated.set_refs(config.depreciated_cost)
         self.roll_building.set_refs(config.roll_building_value)
@@ -794,6 +873,9 @@ class ColumnsPage(QWizardPage):
             self.unit_combos[name].set_ref(ref)
         self.neighborhood.set_ref(config.neighborhood)
         if config.sales and self.sales_file and config.sales_file == self.sales_file:
+            for combo, column in ((self.sale_key, config.sales.key), (self.sale_price, config.sales.price),
+                                  (self.sale_date, config.sales.date)):
+                combo.keep(ColumnRef(self.sales_file, column))
             self.sale_vacant.set_ref(ColumnRef(self.sales_file, config.sales.vacant))
             if self.sale_vacant.ref() is not None:
                 self.vacant_value.setCurrentText(config.sales.vacant_values[0])
@@ -801,12 +883,8 @@ class ColumnsPage(QWizardPage):
     # Result ---------------------------------------------------------------------------------
 
     def isComplete(self) -> bool:
-        if self.parcel_key.ref() is None or any(c.ref() is None for c in self.attribute_keys.values()):
-            return False
-        if self.sales_file:
-            return (all(c.ref() is not None for c in (self.sale_key, self.sale_price, self.sale_date, self.sale_vacant))
-                    and bool(self._vacant_text().strip()))
-        return True
+        """Once everything needed is chosen and every section checked off."""
+        return bool(self.checks.checks) and self.checks.complete
 
     def build_config(self) -> ImportConfig:
         sales = None
