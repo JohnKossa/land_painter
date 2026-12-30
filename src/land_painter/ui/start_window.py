@@ -152,7 +152,7 @@ class StartWindow(QDialog):
         self.note.setStyleSheet(f"color: {themed(MUTED)}")
         self.new_button = QPushButton("New session…")
         self.new_button.clicked.connect(self.accept)
-        self.browse_button = QPushButton("Open…")
+        self.browse_button = QPushButton("Browse…")
         self.browse_button.clicked.connect(self._browse)
         buttons = QHBoxLayout()
         for button in (self.new_button, self.browse_button):
@@ -188,7 +188,7 @@ class StartWindow(QDialog):
 
     def _open(self, item: QListWidgetItem) -> None:
         if item.data(GONE):
-            self.note.setText("That file isn't there any more. Use Open… to find it, or ✕ to take it off the list.")
+            self.note.setText("That file isn't there any more. Use Browse… to find it, or ✕ to take it off the list.")
             return
         self.path = item.data(PATH)
         self.accept()
