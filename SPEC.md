@@ -250,6 +250,7 @@ User should be presented with a screen before the map in which they upload their
 User should have a pane for vacant sales that allows them to flag "known good" sales and "disqualified" sales. These will affect the metrics supplied to the user.
 * The pane shows vacant sales by default and can switch to improved or all sales; it can also filter by flag and to the selected neighborhood (including its sub-neighborhoods).
 * Columns include each mapped unit of measure and, for vacant sales, price per unit, to help spot outliers.
+* The filters take a second row when the pane is narrow. Sales and Compare share one width, which is remembered per computer.
 * Flags apply to all selected rows (buttons, context menu, or keys G / U / D). Each flag change is one undoable action.
 * Shown sales appear as dots on the map, colored by flag. Selecting a sale outlines its parcel; double-clicking flies the map to it; clicking a dot selects its row.
 

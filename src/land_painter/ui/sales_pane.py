@@ -16,6 +16,7 @@ from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
@@ -327,14 +328,22 @@ class SalesPane(QWidget):
             self._flag_actions.append(action)
 
         self.summary = QLabel()
-        filters = QHBoxLayout()
-        filters.addWidget(self.type_filter)
-        filters.addWidget(self.flag_filter)
-        filters.addWidget(self.in_neighborhood)
-        filters.addStretch()
-        filters.addWidget(QLabel("Color:"))
-        filters.addWidget(self.color_by)
-        filters.addWidget(self.show_on_map)
+        self.summary.setWordWrap(True)
+        self.shape_key.setWordWrap(True)
+        which = QHBoxLayout()
+        which.addWidget(self.type_filter)
+        which.addWidget(self.flag_filter)
+        which.addWidget(self.in_neighborhood)
+        which.addStretch()
+        on_map = QHBoxLayout()
+        on_map.addWidget(QLabel("Color:"))
+        on_map.addWidget(self.color_by)
+        on_map.addWidget(self.show_on_map)
+        on_map.addStretch()
+        # One row, or two when the panel is too narrow for it: see resizeEvent.
+        self.filters = filters = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        filters.addLayout(which, 1)
+        filters.addLayout(on_map)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addLayout(filters)
@@ -343,9 +352,19 @@ class SalesPane(QWidget):
         layout.addWidget(self.table, 1)
         layout.addLayout(buttons)
         layout.addWidget(self.summary)
+        # Set outright, since the filters in one row must not keep the panel from being made
+        # narrow enough for two. Compare shares the dock, so this limits how narrow that gets too.
+        self._one_row = filters.minimumSize().width() + 8
+        filters.setDirection(QBoxLayout.Direction.TopToBottom)
+        self.setMinimumWidth(layout.minimumSize().width())
 
         self.apply_filters()
         self.table.resizeColumnsToContents()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.filters.setDirection(QBoxLayout.Direction.LeftToRight if self.width() >= self._one_row
+                                  else QBoxLayout.Direction.TopToBottom)
 
     # Filtering ------------------------------------------------------------------------------------
 
