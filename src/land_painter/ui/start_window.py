@@ -8,7 +8,6 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
-    QApplication,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from . import recent
 from .colors import BAD, MUTED, themed
+from .section import blend
 from .session_files import SESSION_FILTER
 
 PATH, FOLDER, GONE, RIGHT = (Qt.ItemDataRole.UserRole + i for i in range(4))
@@ -37,6 +37,17 @@ def cross_rect(row: QRect) -> QRect:
     return QRect(row.right() + 1 - CROSS, row.top(), CROSS, row.height())
 
 
+def row_colors(palette: QPalette, selected: bool, hovered: bool) -> tuple[QColor, QColor, QColor, QColor]:
+    """A row's background, and its text: plain, faint and warning. The background is tinted here
+    rather than drawn by the style: some draw a dark selection and some (Windows) a pale one,
+    whatever the palette says, and text that suits the one can't be read on the other."""
+    base, ink = palette.color(QPalette.ColorRole.Base), palette.color(QPalette.ColorRole.Text)
+    strong, weak = (0.4, 0.18) if base.lightness() < 128 else (0.17, 0.07)  # a tint shows less on black
+    tint = strong if selected else weak if hovered else 0.0
+    fill = blend(base, palette.color(QPalette.ColorRole.Highlight), tint)
+    return fill, ink, blend(ink, fill, 0.3), QColor(themed(BAD))
+
+
 class _Row(QStyledItemDelegate):
     """Two lines: the name and when it was opened, over the folder and how large it is."""
 
@@ -46,15 +57,10 @@ class _Row(QStyledItemDelegate):
     def paint(self, painter, option, index) -> None:
         option = QStyleOptionViewItem(option)
         self.initStyleOption(option, index)
-        name, option.text = option.text, ""
-        style = option.widget.style() if option.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)
-
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        gone = index.data(GONE)
-        role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
-        ink = option.palette.color(role)
-        faint = ink if selected else QColor(themed(MUTED))
+        name, gone = option.text, index.data(GONE)
+        fill, ink, faint, warning = row_colors(option.palette, bool(option.state & QStyle.StateFlag.State_Selected),
+                                               bool(option.state & QStyle.StateFlag.State_MouseOver))
+        painter.fillRect(option.rect, fill)
         when, size = index.data(RIGHT)
         inside = option.rect.adjusted(PAD, PAD, -PAD - CROSS, -PAD)
         top, bottom = QRect(inside), QRect(inside)
@@ -64,7 +70,7 @@ class _Row(QStyledItemDelegate):
         for line, left, right, colors, bold in (
                 (top, name, when, (faint if gone else ink, faint), not gone),
                 (bottom, index.data(FOLDER), size,
-                 (faint, ink if selected else QColor(themed(BAD)) if gone else faint), False)):
+                 (faint, warning if gone else faint), False)):
             painter.setFont(option.font)
             metrics = painter.fontMetrics()
             painter.setPen(colors[1])

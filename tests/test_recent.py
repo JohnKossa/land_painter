@@ -125,6 +125,37 @@ def test_the_start_window(qapp, tmp_path):  # noqa: F811
     assert new.result() and new.path is None
 
 
+@pytest.mark.parametrize("base, text, highlight", [
+    ("#ffffff", "#000000", "#0078d7"), ("#ffffff", "#000000", "#308cc6"),  # Windows, Fusion
+    ("#1e1e1e", "#ffffff", "#0078d7"), ("#000000", "#ffffff", "#308cc6")])
+def test_rows_can_be_read_in_every_theme(qapp, base, text, highlight):  # noqa: F811
+    from PySide6.QtGui import QColor, QPalette
+
+    from land_painter.ui.start_window import row_colors
+
+    def light(color):
+        parts = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in color.getRgbF()[:3]]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2] + 0.05
+
+    before, palette = qapp.palette(), QPalette()
+    for role, color in ((QPalette.ColorRole.Base, base), (QPalette.ColorRole.Window, base),
+                        (QPalette.ColorRole.Text, text), (QPalette.ColorRole.Highlight, highlight),
+                        (QPalette.ColorRole.HighlightedText, "#ffffff")):
+        palette.setColor(role, QColor(color))
+    qapp.setPalette(palette)
+    try:
+        fills = set()
+        for state in ((False, False), (False, True), (True, False)):
+            fill, *inks = row_colors(palette, *state)
+            fills.add(fill.name())
+            for ink in inks:
+                a, b = sorted((light(fill), light(ink)))
+                assert b / a >= 4.5, (state, fill.name(), ink.name())
+        assert len(fills) == 3  # each state shows
+    finally:
+        qapp.setPalette(before)
+
+
 def test_starting_the_app(qapp, tmp_path, monkeypatch):  # noqa: F811
     from land_painter import app
     from land_painter.ui import start_window
