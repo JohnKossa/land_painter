@@ -234,6 +234,7 @@ def test_neighborhood_window_sections(qapp, session):  # noqa: F811
 
     # Narrow enough for one column, everything still fits across it.
     board = w.popup.board
+    w.popup_dock.setFloating(True)  # to be sized freely
     w.popup_dock.resize(w.popup.minimumWidth() + 4, 700)
     qapp.processEvents()
     assert board.columns == 1 and w.popup.more.isVisible() and not w.popup.delete.isVisible()
@@ -266,3 +267,64 @@ def test_neighborhood_window_sections(qapp, session):  # noqa: F811
     land._revert()
     w._discard_on_close = True  # no "save this session?" prompt
     w.close()
+
+
+def test_the_panel_opens_docked_and_keeps_the_width_it_is_given(qapp, session):  # noqa: F811
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    from land_painter.app import MainWindow
+
+    def open_window():
+        w = MainWindow(session)
+        w._discard_on_close = True
+        w.sales_dock.hide()
+        w.compare_pane.parentWidget().hide()
+        w.resize(1800, 900)
+        w.show()
+        assert not w.popup_dock.isVisible()
+        w._open_popup()
+        settle()
+        return w
+
+    def settle():
+        for _ in range(5):
+            qapp.processEvents()
+
+    w = open_window()
+    dock = w.popup_dock
+    assert not dock.isFloating() and w.popup.board.columns == 1
+    first = dock.width()
+    assert first == w._popup_width.width
+
+    border = QPoint(dock.geometry().right() + 3, 400)
+    QTest.mousePress(w, Qt.MouseButton.LeftButton, pos=border)
+    send_move(qapp, w, border + QPoint(150, 0))
+    settle()
+    QTest.mouseRelease(w, Qt.MouseButton.LeftButton, pos=border + QPoint(150, 0))
+    settle()
+    given = dock.width()
+    assert abs(given - first - 150) <= 3 and sections.load_width("neighborhood") == given
+
+    # Squeezed by something other than the user, it is not remembered so, and it recovers.
+    w.resizeDocks([dock], [first], Qt.Orientation.Horizontal)
+    settle()
+    assert dock.width() == first and sections.load_width("neighborhood") == given
+    dock.setFloating(True)
+    settle()
+    dock.setFloating(False)
+    settle()
+    assert dock.width() == given
+    dock.hide()
+    w.close()
+
+    again = open_window()
+    assert again.popup_dock.width() == given
+    again.close()
+
+
+@pytest.mark.parametrize("width", ['"wide"', "true", "-5", "null", "1e9"])
+def test_a_damaged_width_is_ignored(settings, width):
+    settings.parent.mkdir()
+    settings.write_text(f'{{"widths": {{"neighborhood": {width}}}}}')
+    assert sections.load_width("neighborhood") is None

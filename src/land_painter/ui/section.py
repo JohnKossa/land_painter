@@ -5,8 +5,9 @@ The app's windows nest as dock > panel > section. A :class:`Section` is a title 
 so the key figures stay readable. A :class:`SectionStack` is a column of them, with no gaps.
 A panel's sections are laid out by a ``SectionBoard`` (``section_board.py``).
 
-Which sections are collapsed, and how each board is arranged, is remembered per computer by
-the sections' keys, as the map settings are (see ``map/renderer.py``).
+Which sections are collapsed, how each board is arranged, and how wide each docked panel is
+(``dock_width.py``) are remembered per computer by
+their keys, as the map settings are (see ``map/renderer.py``).
 """
 
 from __future__ import annotations
@@ -87,6 +88,19 @@ def save_layout(board: str, layout: tuple[list[str], list[str]] | None) -> None:
     if layout is not None:
         layouts[board] = {"order": layout[0], "right": layout[1]}
     _write({**data, "layouts": layouts})
+
+
+def load_width(panel: str) -> int | None:
+    """The width the user last gave a docked panel."""
+    widths = _read().get("widths")
+    width = widths.get(panel) if isinstance(widths, dict) else None
+    return width if type(width) is int and 0 < width < 10_000 else None
+
+
+def save_width(panel: str, width: int) -> None:
+    data = _read()
+    widths = data.get("widths")
+    _write({**data, "widths": {**(widths if isinstance(widths, dict) else {}), panel: width}})
 
 
 def fit_rows(table: QTableWidget, least: int = 1, most: int | None = None, scrolls_sideways: bool = False) -> None:

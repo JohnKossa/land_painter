@@ -257,7 +257,7 @@ Map should treat everything initially as a single neighborhood and allow the use
 Map panel should have an unobtrusive but always-present current land ratio study results somewhere near the top of the window.
 
 User should be able to click a neighborhood and have a pop-up that allows them to edit the land table for that neighborhood and also presents the metrics, tests, and evidence at a glance.
-* The pop-up is a floating window that opens beside the click and follows later clicks; it can be docked into the main window. Opening on click can be turned off (View menu).
+* The pop-up is a panel docked beside the map, one column wide at first. It opens with the first click and follows later clicks. The width the user gives it is remembered per computer. It can also be dragged out to float. Opening on click can be turned off (View menu).
 * A header shows the neighborhood's name (a searchable picker), its parcel and sale counts, and Rename, Split, Merge and Delete (in a ⋯ menu when the panel is narrow). Below it are the land table editor, the metrics and the evidence.
 * These are divided into **sections**: Land rate, Adjustments and Land values; Land ratio study, Uniformity, Land allocation, Change from previous roll, and Evidence. Each section has a title bar that collapses it (▼ open, ▶ collapsed). A collapsed section shows its key figures in the title bar. Which sections are collapsed is remembered per computer, across neighborhoods and restarts.
 * The sections are in one column when the panel is narrow and two when it is wide. Only the user changes the width: collapsing or moving a section never resizes the panel or changes the number of columns.
