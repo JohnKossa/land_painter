@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .colors import BAD, themed
+
 ARROW = 9  # px, the ▼/▶
 PAD = 6  # px, around the arrow and at the ends of the title bar
 GRIP = 8  # px, the dots that mark a title bar as one to drag by
@@ -66,11 +68,25 @@ def load_collapsed() -> set[str]:
     return set(_strings(_read().get("collapsed")))
 
 
+def load_expanded() -> set[str]:
+    """The keys of the sections last left open that start out collapsed."""
+    return set(_strings(_read().get("expanded")))
+
+
+def _save_key(listed: str, key: str, present: bool) -> None:
+    data = _read()
+    keys = set(_strings(data.get(listed)))
+    _write({**data, listed: sorted(keys | {key} if present else keys - {key})})
+
+
 def save_collapsed(key: str, collapsed: bool) -> None:
     """Remember one section's state, leaving everything else as saved."""
-    data = _read()
-    keys = set(_strings(data.get("collapsed")))
-    _write({**data, "collapsed": sorted(keys | {key} if collapsed else keys - {key})})
+    _save_key("collapsed", key, collapsed)
+
+
+def save_expanded(key: str, expanded: bool) -> None:
+    """The same for a section that starts out collapsed."""
+    _save_key("expanded", key, expanded)
 
 
 def load_layout(board: str) -> tuple[list[str], list[str]] | None:
@@ -137,6 +153,7 @@ class SectionTitle(QAbstractButton):
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.summary = ""
+        self.warns = False  # the summary is a warning
         self.movable = False
         self._pressed: QPoint | None = None  # where a press that may become a drag began
         self._dragging = False
@@ -237,7 +254,7 @@ class SectionTitle(QAbstractButton):
         painter.drawText(text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
         if self.summary and not self.isChecked():
             text.setLeft(text.left() + self.fontMetrics().horizontalAdvance(self.text()) + 2 * PAD)
-            self._paint_summary(painter, text, blend(ink, window, 0.25))
+            self._paint_summary(painter, text, QColor(themed(BAD)) if self.warns else blend(ink, window, 0.25))
         if self.hasFocus():
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -246,7 +263,7 @@ class SectionTitle(QAbstractButton):
 
     def _paint_summary(self, painter: QPainter, space: QRect, color: QColor) -> None:
         font = self.font()
-        font.setBold(False)
+        font.setBold(self.warns)
         painter.setFont(font)
         painter.setPen(color)
         text = painter.fontMetrics().elidedText(self.summary, Qt.TextElideMode.ElideRight, space.width())
@@ -255,11 +272,13 @@ class SectionTitle(QAbstractButton):
 
 class Section(QWidget):
     """A title bar over ``content``. ``key`` names it in the saved settings, so it must be
-    unique in the app and stay the same if the title changes."""
+    unique in the app and stay the same if the title changes. One that ``starts_collapsed`` is
+    so until the user opens it."""
 
-    def __init__(self, title: str, key: str, content: QLayout, parent=None):
+    def __init__(self, title: str, key: str, content: QLayout, parent=None, starts_collapsed: bool = False):
         super().__init__(parent)
         self.key = key
+        self._starts_collapsed = starts_collapsed
         self.title = SectionTitle(title)
         self.body = QWidget()
         content.setContentsMargins(*MARGINS)
@@ -271,8 +290,14 @@ class Section(QWidget):
         layout.addWidget(self.body, 1)
         self._open_policy = self.sizePolicy()
         self.title.toggled.connect(self._show_state)
-        self.title.clicked.connect(lambda: save_collapsed(self.key, self.collapsed))  # the user's doing only
-        self.set_collapsed(key in load_collapsed())
+        self.title.clicked.connect(self._save)  # the user's doing only
+        self.set_collapsed(key not in load_expanded() if starts_collapsed else key in load_collapsed())
+
+    def _save(self) -> None:
+        if self._starts_collapsed:
+            save_expanded(self.key, not self.collapsed)
+        else:
+            save_collapsed(self.key, self.collapsed)
 
     @property
     def collapsed(self) -> bool:
@@ -281,10 +306,16 @@ class Section(QWidget):
     def set_collapsed(self, collapsed: bool) -> None:
         self.title.setChecked(not collapsed)
 
-    def set_summary(self, text: str) -> None:
-        """What the title bar says while the section is collapsed: plain text, the key figures."""
-        if text != self.title.summary:
-            self.title.summary = text
+    def open_width(self) -> int:
+        """The least it needs when open, whether or not it is now."""
+        self.body.ensurePolished()
+        return max(self.title.minimumSizeHint().width(), self.body.layout().minimumSize().width()) + 2
+
+    def set_summary(self, text: str, warns: bool = False) -> None:
+        """What the title bar says while the section is collapsed: plain text, the key figures.
+        One that ``warns`` stands out, so that a warning inside isn't missed."""
+        if (text, warns) != (self.title.summary, self.title.warns):
+            self.title.summary, self.title.warns = text, warns
             self.title.setAccessibleDescription(text)
             self.title.update()
 
@@ -321,14 +352,17 @@ class SectionStack(QWidget):
         self._layout.addWidget(self._hint)
         self._layout.addStretch(1)  # spare height goes below the sections
 
-    def set_sections(self, sections: list[Section]) -> None:
-        """Show these, in this order; a section in another stack moves here."""
+    def set_sections(self, sections: list[Section], fills: Section | None = None) -> None:
+        """Show these, in this order; a section in another stack moves here. While it is open,
+        ``fills`` takes the spare height."""
         if sections != self.sections or any(s.parentWidget() is not self for s in sections):
             self.sections = list(sections)
             for i, section in enumerate(sections):
                 hidden = section.isHidden() and section.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide)
                 self._layout.insertWidget(i, section)
                 section.setVisible(not hidden)  # at once: a widget given a new parent is hidden until told
+        for section in self.sections:  # against the 1 of the space below, which a collapsed section leaves it all to
+            self._layout.setStretchFactor(section, 1000 if section is fills else 0)
         self.show_hint()
 
     def show_hint(self) -> None:

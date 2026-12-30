@@ -7,6 +7,9 @@ row's "Use" says which to take (or a point between, or a typed value), and Apply
 chosen rows as one undoable edit. Each proposal carries a margin, roughly how far off it could
 be, so no line is drawn at a number of sales.
 
+How the levels are worked out is set in the sections on the left (above the levels, when the window
+is narrow); the levels have the rest. The effect of what is chosen, and Apply, are always in view.
+
 Computed when opened and on Refresh, not live. Double-clicking a row selects that neighborhood
 on the map.
 """
@@ -22,20 +25,24 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QButtonGroup,
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QGridLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from .. import levels, size_fit
@@ -44,7 +51,10 @@ from ..land_table import LandTable, MarginalRate
 from ..metrics import IMPROVED, MIN_UNIT_COVERAGE, VACANT, improved_land_ratios, ratio_studies
 from ..session import Session
 from .colors import BAD, MUTED, span, themed
+from .frozen_table import FrozenTable
 from .metrics_panel import fmt, stat_color
+from .section import Section, SectionStack, fit_rows
+from .section_board import WheelGuard
 from .split_check import NumericItem
 from .tasks import run_with_progress
 
@@ -59,11 +69,16 @@ HEADERS = ["Neighborhood", "Current", "Roll",
  NEW) = range(len(HEADERS))
 MARKET_COLUMNS = {VACANT: (V_SALES, V_OWN, V_PROPOSED, V_MARGIN), IMPROVED: (I_SALES, I_OWN, I_PROPOSED, I_MARGIN)}
 
-K_HEADERS = ["Lean on the anchor", "Vacant: held-out COD", "Vacant: in-sample", "Improved: held-out COD",
-             "Improved: in-sample"]
+K_HEADERS = ["Lean on\nthe anchor", "Vacant\nheld-out", "Vacant\nin-sample", "Improved\nheld-out",
+             "Improved\nin-sample"]
 K_MARKET = {1: VACANT, 2: VACANT, 3: IMPROVED, 4: IMPROVED}
 WIDE_MARGIN = 0.5  # a margin this wide or wider is drawn fully faded; narrower ones in proportion
 BLANK = "—"
+ROW = 22  # px, a table row
+SIZE = (1320, 760)  # px, until the contents say how wide
+LEVELS_LEAST = 90  # characters: with less beside the settings than this, they go above the levels instead
+LEVELS_HEIGHT = 330  # px, the least for the levels, the settings above scrolling away instead
+LEAST_HEIGHT = 420  # px, for the window
 
 EXPLAIN = (
     "One row per neighborhood under the one chosen, covering the parcels directly in it.\n\n"
@@ -71,9 +86,9 @@ EXPLAIN = (
     "shown as ×). Each proposal blends two estimates: the neighborhood's own sales, and an anchor, which is "
     "where the previous roll had it, moved by how far the market has shifted from the roll across all of "
     "these neighborhoods.\n\n"
-    "How far to lean on the anchor is set by the table at the top. Each row of it was scored by predicting "
-    "every sale from a level worked out without that sale (held-out); the row whose predictions scatter least "
-    "is used. In-sample flatters, because each sale helped set its own level. Click another row, in the "
+    "How far to lean on the anchor is set by the table under \"Lean on the anchor\". Each row of it was scored "
+    "by predicting every sale from a level worked out without that sale (held-out); the row whose predictions "
+    "scatter least is used. In-sample flatters, because each sale helped set its own level. Click another row, in the "
     "vacant or the improved columns, to use it for that market.\n\n"
     "± is roughly how far off a proposal could be. It narrows with more sales, with sales that agree, and "
     "when the sales are a large share of the neighborhood's parcels in that market. A neighborhood with no "
@@ -148,7 +163,7 @@ class ProposeLevelsDialog(QDialog):
         returns the neighborhoods that changed, or None when it declined to."""
         super().__init__(parent)
         self.setWindowTitle("Propose levels")
-        self.resize(1320, 760)
+        self.resize(*SIZE)
         self._session = session
         self._apply = apply if apply is not None else session.set_land_tables
         self._k: dict[str, float | None] = {VACANT: None, IMPROVED: None}  # None: leave-one-out chooses
@@ -158,7 +173,12 @@ class ProposeLevelsDialog(QDialog):
         self._filling = False
         self._roll_cache: tuple | None = None
 
+        self._fitted = self.width()  # the width last given to it here, not by the user
+        self._side_by_side: bool | None = None  # not laid out yet
+        self._wheel = WheelGuard(self)
+
         self.scope = QComboBox()
+        self.scope.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.scope.currentIndexChanged.connect(self._settings_changed)
         refresh = QPushButton("Refresh")
         refresh.clicked.connect(self.refresh)
@@ -172,8 +192,13 @@ class ProposeLevelsDialog(QDialog):
         self.own_tables.setChecked(True)
         self.table_source = QComboBox()
         self.table_source.setEnabled(False)
+        self.table_source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.table_source.setMinimumContentsLength(12)
+        self.table_source.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._wheel.watch(self.table_source)
         self.table_warning = QLabel("Every neighborhood's unit, curve and adjustments will be replaced by this "
                                     "table's. Only the level stays its own.")
+        self.table_warning.setWordWrap(True)
         self.table_warning.setStyleSheet(f"color: {themed(BAD)}")
         self.table_warning.setVisible(False)
         structure = QButtonGroup(self)
@@ -190,37 +215,48 @@ class ProposeLevelsDialog(QDialog):
         anchor.addButton(self.lean_region)
         self.lean_region.toggled.connect(self._settings_changed)
 
-        settings = QGridLayout()
-        settings.addWidget(QLabel("Structure:"), 0, 0)
-        settings.addWidget(self.own_tables, 0, 1)
-        settings.addWidget(self.one_table, 0, 2)
-        settings.addWidget(self.table_source, 0, 3)
-        settings.addWidget(self.table_warning, 1, 1, 1, 4)
-        settings.addWidget(QLabel("Thin neighborhoods lean on:"), 2, 0)
-        settings.addWidget(self.lean_roll, 2, 1)
-        settings.addWidget(self.lean_region, 2, 2)
-        settings.setColumnStretch(4, 1)
+        one_table = QHBoxLayout()
+        one_table.addWidget(self.one_table)
+        one_table.addWidget(self.table_source, 1)
+        self._rows = [QBoxLayout(QBoxLayout.Direction.TopToBottom) for _ in range(3)]  # in a line when there's room
+        tables, leans, lean = self._rows
+        tables.addWidget(self.own_tables)
+        tables.addLayout(one_table, 1)
+        leans.addWidget(self.lean_roll)
+        leans.addWidget(self.lean_region)
+        leans.addStretch(1)
+        settings = QVBoxLayout()
+        settings.setSpacing(4)
+        settings.addWidget(QLabel("Structure:"))
+        settings.addLayout(tables)
+        settings.addWidget(self.table_warning)
+        settings.addWidget(QLabel("Thin neighborhoods lean on:"))
+        settings.addLayout(leans)
+        self.settings_section = Section("Settings", "levels.settings", settings)
 
         self.roll_note = QLabel()
+        self.roll_note.setWordWrap(True)
         self.roll_note.setStyleSheet(f"color: {themed(MUTED)}")
         self.roll_curve = QPushButton("Show the roll's curve…")
         self.roll_curve.clicked.connect(self._show_roll_curve)
-        roll = QHBoxLayout()
-        roll.addWidget(self.roll_note, 1)
-        roll.addWidget(self.roll_curve)
+        roll = QVBoxLayout()
+        roll.addWidget(self.roll_note)
+        roll.addWidget(self.roll_curve, 0, Qt.AlignmentFlag.AlignLeft)
+        self.roll_section = Section("Roll fit", "levels.roll", roll, starts_collapsed=True)
 
         self.k_table = QTableWidget(0, len(K_HEADERS))
         self.k_table.setHorizontalHeaderLabels(K_HEADERS)
         self.k_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.k_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.k_table.verticalHeader().setVisible(False)
-        self.k_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.k_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # it is given its width
+        self.k_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.k_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.k_table.setToolTip("How far to lean on the anchor, scored by predicting each sale from a level worked "
                                 "out without it. The marked row is in use. Click a row in a market's columns to "
                                 "use it for that market.")
         self.k_table.cellClicked.connect(self._k_clicked)
-        self.k_table.verticalHeader().setDefaultSectionSize(22)
-        self.k_table.setFixedHeight(22 * (len(levels.K_CANDIDATES) + 1) + 12)
+        self.k_table.verticalHeader().setDefaultSectionSize(ROW)
         self.market_notes = {VACANT: QLabel(), IMPROVED: QLabel()}
         for label in self.market_notes.values():
             label.setWordWrap(True)
@@ -228,32 +264,43 @@ class ProposeLevelsDialog(QDialog):
         self.let_choose = QPushButton("Let held-out sales choose")
         self.let_choose.setToolTip("Go back to the rows leave-one-out picked.")
         self.let_choose.clicked.connect(self._reset_k)
+        k_note = QLabel("COD for each choice: lower is better. Click one to use it.")
+        k_note.setWordWrap(True)
+        k_note.setStyleSheet(f"color: {themed(MUTED)}")
+        scores = QVBoxLayout()
+        scores.addWidget(k_note)
+        scores.addWidget(self.k_table)
+        scores.addStretch(1)
         notes = QVBoxLayout()
         notes.addWidget(self.market_notes[VACANT])
         notes.addWidget(self.market_notes[IMPROVED])
-        notes.addStretch(1)
         notes.addWidget(self.let_choose, 0, Qt.AlignmentFlag.AlignLeft)
-        lean = QHBoxLayout()
-        lean.addWidget(self.k_table, 3)
-        lean.addLayout(notes, 2)
+        notes.addStretch(1)
+        lean.addLayout(scores, 1)
+        lean.addLayout(notes, 1)
+        self.lean_section = Section("Lean on the anchor", "levels.lean", lean)
 
         self.note = QLabel()
         self.note.setStyleSheet(f"color: {themed(MUTED)}")
         self.note.setWordWrap(True)
-        self.table = QTableWidget(0, len(HEADERS))
+        self.table = FrozenTable(len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setMinimumSectionSize(ROW)
+        self.table.verticalHeader().setDefaultSectionSize(ROW)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSortIndicator(NAME, Qt.SortOrder.AscendingOrder)
+        self.table.horizontalHeader().setHighlightSections(False)
         self.table.setSortingEnabled(True)
-        self.table.setItemDelegateForColumn(USE, _UseDelegate(self.table))
+        self.table.hold([NAME], [USE, NEW], {USE: _UseDelegate})
         self.table.cellDoubleClicked.connect(self._activated)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.itemSelectionChanged.connect(self._show_selected)
 
         fill = QHBoxLayout()
-        self.fill_label = QLabel("For the selected rows (every row when none is selected):")
+        self.fill_label = QLabel()
         fill.addWidget(self.fill_label)
         self.fill_buttons = {}
         for use, text in ((USE_VACANT, "Use vacant"), (USE_IMPROVED, "Use improved"), (USE_MIDPOINT, "Use midpoint"),
@@ -267,6 +314,12 @@ class ProposeLevelsDialog(QDialog):
         help_label.setStyleSheet(f"color: {themed(MUTED)}")
         fill.addWidget(help_label)
 
+        content = QVBoxLayout()
+        content.addWidget(self.note)
+        content.addWidget(self.table, 1)
+        content.addLayout(fill)
+        self.levels_section = Section("Levels", "levels.levels", content)
+
         self.result = QLabel()
         self.result.setWordWrap(True)
         self.result.setTextFormat(Qt.TextFormat.RichText)
@@ -279,23 +332,100 @@ class ProposeLevelsDialog(QDialog):
         buttons.addButton(self.apply_button, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.rejected.connect(self.reject)
 
+        # The settings scroll if they must, beside the levels; in a narrow window all of it is one column.
+        self._setup, self._beside = SectionStack(), SectionStack()
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setWidget(self._setup)
+        body = QWidget()
+        columns = QHBoxLayout(body)
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.addWidget(self._scroll)
+        columns.addWidget(self._beside, 1)
+
+        says = QVBoxLayout()
+        says.addWidget(self.result)
+        says.addWidget(self.stale)
+        bottom = QHBoxLayout()
+        bottom.addLayout(says, 1)
+        bottom.addWidget(buttons)
+
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetNoConstraint)  # _arrange says how narrow it can get
         layout.addLayout(top)
-        layout.addLayout(settings)
-        layout.addLayout(roll)
-        layout.addLayout(lean)
-        layout.addWidget(self.note)
-        layout.addWidget(self.table, 1)
-        layout.addLayout(fill)
-        layout.addWidget(self.result)
-        layout.addWidget(self.stale)
-        layout.addWidget(buttons)
+        layout.addWidget(body, 1)
+        layout.addLayout(bottom)
 
         self._result_timer = QTimer(self)  # many rows change at once under the fill buttons: one recount
         self._result_timer.setSingleShot(True)
         self._result_timer.setInterval(0)
         self._result_timer.timeout.connect(self.update_result)
         self._show_apply()
+        self._show_selected()
+        self._arrange()
+
+    # --- Layout --------------------------------------------------------------------------------------
+
+    def _setup_width(self) -> int:
+        """What the settings need so that the whole table of leans shows, beside a scroll bar."""
+        header, table = self.k_table.horizontalHeader(), self.k_table
+        columns = sum(max(header.sectionSizeHint(c), table.sizeHintForColumn(c)) for c in range(table.columnCount()))
+        table.setMinimumWidth(columns + 2 * table.frameWidth())
+        # Reckoned from the widest rows, not asked of the sections: they lie differently above the levels.
+        choose = self.one_table.sizeHint().width() + ROW + self.table_source.minimumSizeHint().width()
+        needed = max(table.minimumWidth(), choose, self.own_tables.sizeHint().width(),
+                     self.lean_roll.sizeHint().width(), self.lean_region.sizeHint().width())
+        margins = self.settings_section.body.layout().contentsMargins()
+        return needed + margins.left() + margins.right() + 2 + self._scroll.verticalScrollBar().sizeHint().width()
+
+    def _sections(self) -> list[Section]:
+        return [self.settings_section, self.lean_section, self.roll_section, self.levels_section]
+
+    def _arrange(self) -> None:
+        """The settings beside the levels when both fit, and above them when not."""
+        setup = self._setup_width()
+        margins, needed = self.layout().contentsMargins(), self.levels_section.open_width()
+        bar = self._scroll.verticalScrollBar().sizeHint().width()
+        self.setMinimumSize(max(setup, needed + bar) + margins.left() + margins.right(), LEAST_HEIGHT)
+        beside = self.width() >= setup + max(LEVELS_LEAST * self.fontMetrics().averageCharWidth(), needed + 2 * bar)
+        if beside != self._side_by_side:
+            self._side_by_side = beside
+            *settings, of_levels = self._sections()
+            direction = QBoxLayout.Direction.TopToBottom if beside else QBoxLayout.Direction.LeftToRight
+            for row in self._rows:
+                row.setDirection(direction)
+            self._setup.set_sections(settings if beside else [*settings, of_levels], None if beside else of_levels)
+            self._beside.set_sections([of_levels] if beside else [], of_levels)
+            self._beside.setVisible(beside)
+            of_levels.body.setMinimumHeight(0 if beside else LEVELS_HEIGHT)
+        self._scroll.setMinimumWidth(setup)
+        self._scroll.setMaximumWidth(setup if beside else 16_777_215)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._arrange()
+
+    def _fit_width(self) -> None:
+        """Widen the window until every column shows, as far as the screen allows. Not once the
+        user has given it a width."""
+        if self.width() != self._fitted or self.isMaximized():
+            return
+        table, margins = self.table, self.layout().contentsMargins()
+        inside = (table.horizontalHeader().length() + 2 * table.frameWidth()
+                  + table.verticalScrollBar().sizeHint().width())
+        body, outline = self.levels_section.body.layout().contentsMargins(), 2
+        needed = (self._setup_width() + self._scroll.parentWidget().layout().spacing() + outline + body.left()
+                  + body.right() + inside + margins.left() + margins.right())
+        screen, frame = self.screen().availableGeometry(), self.frameGeometry()
+        extra = frame.width() - self.width()
+        width = max(self.width(), min(needed, screen.width() - extra))
+        if width != self.width():
+            left = frame.x() - (width - self.width()) // 2  # about the same middle
+            self.resize(width, self.height())
+            self.move(max(screen.left(), min(left, screen.right() + 1 - width - extra)), frame.y())
+        self._fitted = self.width()
 
     # --- What to propose for -----------------------------------------------------------------------
 
@@ -323,6 +453,7 @@ class ProposeLevelsDialog(QDialog):
     def open_on(self, neighborhood: int) -> None:
         self.set_scope(neighborhood)
         self.refresh()
+        self._fit_width()
 
     def _fill_table_sources(self) -> None:
         """The tables "This table for all" can take: those of the neighborhoods above and under the scope."""
@@ -421,8 +552,30 @@ class ProposeLevelsDialog(QDialog):
         self._show_roll()
         self._show_k_table()
         self._show_rows()
+        self._show_summaries()
+        self._arrange()  # the settings' width follows what is in them
         self.stale.setVisible(False)
         self.update_result()
+
+    def _show_summaries(self) -> None:
+        """What the settings' title bars say while collapsed: what is in use, and any warning."""
+        found = self._found
+        if found.one_table:
+            self.settings_section.set_summary(f"Replaces every table with {self.table_source.currentText()}", True)
+        else:
+            on = "the region's own level" if self.lean_region.isChecked() else "the roll, moved by the market"
+            self.settings_section.set_summary(f"Own tables · lean on {on}")
+        parts = [f"{market.capitalize()}: {'none' if p.problem is not None else k_text(p.k)}"
+                 for market, p in found.markets.items()]
+        weak = [market for market, p in found.markets.items() if self._weaker_than_it_looks(p)]
+        if weak:
+            parts.insert(0, f"{' and '.join(weak).capitalize()} levels weaker than they look")
+        self.lean_section.set_summary(" · ".join(parts), bool(weak))
+        best = next((unit for unit in found.roll if unit.cod is not None), None)
+        self.roll_section.set_summary(
+            "no roll" if not found.roll else "can't be reproduced" if best is None
+            else f"per {best.unit}, COD {best.cod:.1f}" + ("" if best.covers else f", on only {best.coverage:.0%}"),
+            best is not None and not best.covers)
 
     def _show_roll(self) -> None:
         roll = self._found.roll
@@ -467,9 +620,17 @@ class ProposeLevelsDialog(QDialog):
                     if score is None:
                         item.setForeground(QColor(themed(MUTED)))
                     table.setItem(r, column, item)
+        fit_rows(table)
         for market, label in self.market_notes.items():
             label.setText(self._market_note(market))
         self.let_choose.setEnabled(any(k is not None for k in self._k.values()))
+
+    @staticmethod
+    def _weaker_than_it_looks(proposal: levels.LevelProposal) -> bool:
+        """Whether held-out sales scatter much more than in-sample ones do."""
+        chosen = proposal.score() if proposal.problem is None else None
+        return (chosen is not None and chosen.loo_cod is not None and chosen.cod is not None
+                and chosen.loo_cod > 1.5 * chosen.cod + 2)
 
     def _market_note(self, market: str) -> str:
         proposal = self._found.markets[market]
@@ -484,9 +645,7 @@ class ProposeLevelsDialog(QDialog):
         text = f"{name}: {proposal.n:,} sales. Leaning on {leans}. {who.capitalize()} \"{k_text(proposal.k)}\"."
         if proposal.anchor_margin is not None:
             text += f" With no sales, a level is within about {margin_text(proposal.anchor_margin)}."
-        chosen = proposal.score()
-        if chosen is not None and chosen.loo_cod is not None and chosen.cod is not None \
-                and chosen.loo_cod > 1.5 * chosen.cod + 2:
+        if self._weaker_than_it_looks(proposal):
             text += " Held-out sales scatter much more than in-sample: the levels are weaker than they look."
         return text
 
@@ -548,10 +707,8 @@ class ProposeLevelsDialog(QDialog):
         table.setSortingEnabled(True)
         self._filling = False
 
-        left_out = (f" {found.not_levelled:,} more have no land table and are left out."
-                    if found.not_levelled else "")
-        self.note.setText(f"{len(found.indices):,} neighborhoods.{left_out} Nothing is chosen until you say so "
-                          "under \"Use\" or type a value under \"New level\".")
+        self.note.setText(f"{found.not_levelled:,} more have no land table and are left out.")
+        self.note.setVisible(found.not_levelled > 0)
         both = all(p.problem is None for p in found.markets.values())
         self.fill_buttons[USE_VACANT].setEnabled(found.markets[VACANT].problem is None)
         self.fill_buttons[USE_IMPROVED].setEnabled(found.markets[IMPROVED].problem is None)
@@ -630,6 +787,10 @@ class ProposeLevelsDialog(QDialog):
         rows = sorted({i.row() for i in self.table.selectedIndexes()}) or range(self.table.rowCount())
         for index in [self.table.item(r, NAME).data(Qt.ItemDataRole.UserRole) for r in rows]:
             self.choose(index, use)
+
+    def _show_selected(self) -> None:
+        n = len({i.row() for i in self.table.selectedIndexes()})
+        self.fill_label.setText(f"{n:,} selected:" if n else "Every row (or select some):")
 
     def _item_changed(self, item: QTableWidgetItem) -> None:
         if self._filling or item.column() not in (USE, NEW):
@@ -742,6 +903,8 @@ class ProposeLevelsDialog(QDialog):
         n = len(self._choices)
         self.apply_button.setText(f"Apply {n:,} as one edit" if n else "Apply")
         self.apply_button.setEnabled(n > 0)
+        if self._found is not None:
+            self.levels_section.set_summary(f"{n:,} of {len(self._found.indices):,} chosen")
 
     def apply(self) -> None:
         """Write the chosen rows as one undoable edit, then work the proposals out again."""
