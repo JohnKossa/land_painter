@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import threading
 from collections.abc import Callable
 
@@ -102,6 +103,10 @@ def run_with_progress[T](parent: QWidget | None, label: str, work: Callable[[], 
         except BaseException as exc:  # noqa: BLE001 - re-raised on the UI thread
             relay.finished.emit(None, exc)
 
+    # Free garbage now, on the UI thread: a closed dialog caught in a reference cycle would
+    # otherwise be freed whenever the work's allocations set off a collection, possibly on the
+    # worker thread or mid-way through the loop below, and deleting Qt widgets there crashes.
+    gc.collect()
     threading.Thread(target=target, daemon=True).start()
     loop.exec()
     dialog.close()

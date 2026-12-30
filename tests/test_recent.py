@@ -170,9 +170,6 @@ def test_starting_the_app(qapp, tmp_path, monkeypatch):  # noqa: F811
             accepted, self.path = answers.pop(0)
             return accepted
 
-        def deleteLater(self):
-            pass
-
     monkeypatch.setattr(start_window, "StartWindow", Window)
     monkeypatch.setattr(app, "new_session", lambda: asked.append("new"))
     monkeypatch.setattr(app, "open_session", lambda path: asked.append(path) or (path == "good" and "session") or None)

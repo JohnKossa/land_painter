@@ -8,7 +8,8 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+import shiboken6
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -48,6 +49,18 @@ def _basemap_config() -> dict | None:
 _windows: list[MainWindow] = []  # keep top-level windows alive
 
 
+def dispose(dialog: QWidget) -> None:
+    """Delete a finished dialog now, here on the UI thread.
+
+    Its Python side may be in a reference cycle (the wizard's pages keep the wizard), and then
+    it is only freed when Python next collects garbage, which can happen at any moment: on the
+    worker thread that loads a session, or in the middle of the event loop. Qt widgets deleted
+    there crash the app (an access violation). Read everything needed from it first.
+    """
+    if isinstance(dialog, QObject) and shiboken6.isValid(dialog):
+        shiboken6.delete(dialog)
+
+
 def show_window(session: Session) -> MainWindow:
     window = MainWindow(session)
     _windows.append(window)
@@ -67,7 +80,7 @@ def start() -> Session | None:
         window = StartWindow()
         chosen = window.exec()
         path = window.path
-        window.deleteLater()
+        dispose(window)
         if not chosen:
             return None
         session = open_session(path) if path else new_session()
@@ -80,12 +93,15 @@ def new_session(parent=None, files: list[str] | None = None) -> Session | None:
     from .ui.upload import UploadWizard
 
     wizard = UploadWizard(files, parent)
-    accepted = wizard.exec()
-    if wizard.session_path:
-        return open_session(wizard.session_path, parent)
+    try:
+        accepted = wizard.exec()
+        session_path, config, prepared = wizard.session_path, wizard.config, wizard.prepared()
+    finally:
+        dispose(wizard)
+    if session_path:
+        return open_session(session_path, parent)
     if not accepted:
         return None
-    config, prepared = wizard.config, wizard.prepared()
     try:
         return run_with_progress(parent, "Loading parcels and building the session…",
                                  lambda: Session.new(build_dataset(config, prepared)))
