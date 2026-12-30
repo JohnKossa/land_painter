@@ -55,6 +55,7 @@ from .upload import (
     ROLE_LABELS,
     SEVERITY_COLORS,
     AddUnitDialog,
+    UnitList,
     category_combo,
     show_characteristics,
 )
@@ -120,14 +121,13 @@ class AddSourceDialog(QDialog):
         char_box = QGroupBox("Characteristics: how each column can be used in land table adjustments")
         QVBoxLayout(char_box).addWidget(self.characteristics)
 
-        self._unit_combos: dict[str, QComboBox] = {}
-        self._units_form = QFormLayout()
+        self.unit_list = UnitList()
         units_box = QGroupBox("Units of measure (optional)")
         units_layout = QVBoxLayout(units_box)
         units_layout.addWidget(QLabel(
             "Point a unit at a column of this file. Changing a unit that is already mapped revalues every "
-            "land table priced or counted per that unit."))
-        units_layout.addLayout(self._units_form)
+            "land table priced or counted per that unit. Click a new unit's name to rename it; ✕ removes it."))
+        units_layout.addWidget(self.unit_list)
         add_unit = QPushButton("Add unit…")
         add_unit.clicked.connect(self._add_unit_clicked)
         units_layout.addWidget(add_unit, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -189,13 +189,20 @@ class AddSourceDialog(QDialog):
         key = self.key.currentText()
         return {c: kind for c, kind in self._info.columns.items() if kind in NUMERIC and c != key}
 
+    @property
+    def _unit_combos(self) -> dict[str, QComboBox]:
+        """Unit name -> the combo choosing its column, as currently named."""
+        return self.unit_list.fields()
+
     def _add_unit_row(self, name: str, column: str | None = None) -> None:
         combo = QComboBox()
-        self._unit_combos[name] = combo
         self._fill_unit_combo(name, combo)
         if column is not None and combo.findData(column) >= 0:
             combo.setCurrentIndex(combo.findData(column))
-        self._units_form.addRow(f"{name}:", combo)
+        # A unit the session already has may price land tables by its name: it stays as it is.
+        locked = (f"{name} is already part of this session, and land tables may be priced per it by name, "
+                  "so it can't be renamed or removed here." if name in self._base.units else "")
+        self.unit_list.add(name, combo, locked)
 
     def _fill_unit_combo(self, name: str, combo: QComboBox) -> None:
         current = self._base.units.get(name)

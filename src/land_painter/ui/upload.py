@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -299,11 +300,7 @@ class AddUnitDialog(QDialog):
 
     def _problem(self) -> str:
         name = self.unit_name()
-        if name.lower() == "lot":
-            return "Lot is built in: every parcel is 1 lot."
-        if name.lower() in self._taken:
-            return f"There is already a unit named {name}."
-        return ""
+        return unit_name_problem(name, list(self._taken)) if name else ""
 
     def _update(self) -> None:
         problem = self._problem()
@@ -315,6 +312,107 @@ class AddUnitDialog(QDialog):
     def _accept_if_ready(self) -> None:
         if self.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled():
             self.accept()
+
+
+def unit_name_problem(name: str, others: list[str]) -> str:
+    """Why ``name`` can't be a unit's name beside ``others``, or "" when it can."""
+    if not name:
+        return "A unit needs a name."
+    if name.lower() == "lot":
+        return "Lot is built in: every parcel is 1 lot."
+    if name.lower() in {other.lower() for other in others}:
+        return f"There is already a unit named {name}."
+    return ""
+
+
+class UnitList(QWidget):
+    """Units of measure, one row each: its name (click to rename), the field that chooses its
+    column, and a button that removes the row. A row can be ``locked`` (with the reason as its
+    tooltip): its name and its removal are then fixed, as for a unit land tables may already use."""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows: list[tuple[QLineEdit, QWidget, QToolButton]] = []
+        self._grid = QGridLayout()
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setColumnStretch(1, 1)
+        self.problem = QLabel()
+        self.problem.setWordWrap(True)
+        self.problem.setStyleSheet(f"color: {themed(SEVERITY_COLORS[WARNING])}")
+        self.problem.hide()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(self._grid)
+        layout.addWidget(self.problem)
+
+    def add(self, name: str, field: QWidget, locked: str = "") -> None:
+        edit = QLineEdit(name)
+        edit.setProperty("unit_name", name)
+        edit.setMinimumWidth(140)
+        remove = QToolButton()
+        remove.setText("✕")
+        remove.setAutoRaise(True)
+        if locked:
+            edit.setReadOnly(True)
+            edit.setFrame(False)
+            remove.setEnabled(False)
+            for widget in (edit, remove):
+                widget.setToolTip(locked)
+        else:
+            edit.setToolTip("Click to rename this unit")
+            remove.setToolTip(f"Remove {name}")
+            edit.editingFinished.connect(lambda edit=edit: self._renamed(edit))
+            remove.clicked.connect(lambda _=False, edit=edit: self.remove(edit.property("unit_name")))
+        self._rows.append((edit, field, remove))
+        self._lay_out()
+        self.changed.emit()
+
+    def names(self) -> list[str]:
+        return [edit.property("unit_name") for edit, _, _ in self._rows]
+
+    def fields(self) -> dict:
+        """Unit name -> its field, in the order shown."""
+        return {edit.property("unit_name"): field for edit, field, _ in self._rows}
+
+    def remove(self, name: str) -> None:
+        row = next((r for r in self._rows if r[0].property("unit_name") == name), None)
+        if row is None:
+            return
+        self._rows.remove(row)
+        for widget in row:
+            self._grid.removeWidget(widget)
+            widget.deleteLater()
+        self._lay_out()
+        self._say("")
+        self.changed.emit()
+
+    def _renamed(self, edit: QLineEdit) -> None:
+        old, new = edit.property("unit_name"), edit.text().strip()
+        if new == old:
+            edit.setText(old)  # drop stray spaces
+            return
+        problem = unit_name_problem(new, [n for n in self.names() if n != old])
+        if problem:
+            edit.setText(old)
+            self._say(f"{problem} {old} keeps its name.")
+            return
+        edit.setText(new)
+        edit.setProperty("unit_name", new)
+        next(r[2] for r in self._rows if r[0] is edit).setToolTip(f"Remove {new}")
+        self._say("")
+        self.changed.emit()
+
+    def _say(self, text: str) -> None:
+        self.problem.setText(text)
+        self.problem.setVisible(bool(text))
+
+    def _lay_out(self) -> None:
+        for i, (edit, field, remove) in enumerate(self._rows):
+            self._grid.addWidget(edit, i, 0)
+            self._grid.addWidget(field, i, 1)
+            self._grid.addWidget(remove, i, 2)
 
 
 def _column_summary(ref: ColumnRef) -> str:
@@ -611,14 +709,18 @@ class ColumnsPage(QWizardPage):
 
         # Units of measure
         self.units_box = QGroupBox("Units of measure (lot is automatic: every parcel is 1 lot)")
-        self.units_form = QFormLayout(self.units_box)
-        self.unit_combos: dict[str, ColumnCombo] = {}
+        units_layout = QVBoxLayout(self.units_box)
+        self.unit_list = UnitList()
         self._unit_options = cost_options
         for name in DEFAULT_UNITS:
             self._add_unit_row(name)
         add_unit = QPushButton("Add another unit of measure…")
         add_unit.clicked.connect(self._add_unit_clicked)
-        self.units_form.addRow(add_unit)
+        units_note = QLabel("Click a unit's name to rename it; ✕ removes a unit you don't need.")
+        units_note.setStyleSheet(f"color: {themed(MUTED)}")
+        units_layout.addWidget(units_note)
+        units_layout.addWidget(self.unit_list)
+        units_layout.addWidget(add_unit, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.units_box)
 
         # Neighborhoods
@@ -665,11 +767,15 @@ class ColumnsPage(QWizardPage):
         text = self.vacant_value.currentText()
         return text if self._vacant_index(text) >= 0 else text.strip()
 
+    @property
+    def unit_combos(self) -> dict[str, ColumnCombo]:
+        """Unit name -> the combo choosing its column, as currently named."""
+        return self.unit_list.fields()
+
     def _add_unit_row(self, name: str, ref: ColumnRef | None = None) -> None:
         combo = ColumnCombo(self._unit_options, allow_none=True)
         combo.set_ref(ref or self._suggested(unit_field(name), self._unit_options))
-        self.unit_combos[name] = combo
-        self.units_form.insertRow(len(self.unit_combos) - 1, f"{name}:", combo)
+        self.unit_list.add(name, combo)
 
     def _add_unit_clicked(self) -> None:
         dialog = AddUnitDialog(self._unit_options, list(self.unit_combos), self)

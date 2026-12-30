@@ -193,3 +193,37 @@ def test_add_dialog_adds_a_unit_named_after_browsing_columns(qapp, session, wate
     assert dialog.unit_changes()["Waterfront"] == "lake_ft"
     rebuilt = session.rebuild(dialog.build_config())
     assert rebuilt.dataset.unit_values("Waterfront")[3] == 120.0
+
+
+def test_new_units_can_be_renamed_and_removed_but_the_sessions_own_cannot(qapp, session, waterfront, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    from land_painter.ui import data_sources
+
+    class Chooser(data_sources.AddUnitDialog):
+        def exec(self):
+            self.columns.setCurrentRow([self.columns.item(i).text() for i in range(self.columns.count())]
+                                       .index("lake_ft"))
+            self.name.setText("Waterfront")
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(data_sources, "AddUnitDialog", Chooser)
+    dialog = data_sources.AddSourceDialog(session, waterfront, inspect(waterfront))
+    rows = {edit.property("unit_name"): (edit, remove) for edit, _, remove in dialog.unit_list._rows}
+    for name in session.dataset.config.units:  # land tables may be priced per these by name
+        edit, remove = rows[name]
+        assert edit.isReadOnly() and not remove.isEnabled()
+
+    dialog._add_unit_clicked()
+    edit = next(e for e, _, _ in dialog.unit_list._rows if e.property("unit_name") == "Waterfront")
+    edit.setText("Canal frontage")
+    edit.editingFinished.emit()
+    changes = dialog.unit_changes()
+    assert changes["Canal frontage"] == "lake_ft" and "Waterfront" not in changes
+    unmapped = [n for n in dialog.unit_list.names() if n not in session.dataset.config.units and n != "Canal frontage"]
+    for name in unmapped:
+        dialog.unit_list.remove(name)
+    assert dialog.unit_list.names() == [*session.dataset.config.units, "Canal frontage"]
+    assert dialog.unit_changes() == {"Canal frontage": "lake_ft"}  # a removed unit maps nothing
+    rebuilt = session.rebuild(dialog.build_config())
+    assert rebuilt.dataset.unit_values("Canal frontage")[3] == 120.0
