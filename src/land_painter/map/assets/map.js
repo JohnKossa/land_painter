@@ -92,6 +92,7 @@ function render() {
         return new BitmapLayer(props, {
           data: null,
           image: props.data,
+          desaturate: state.basemap.desaturate || 0,  // keeps the street map behind the parcel colors
           bounds: [boundingBox[0][0], boundingBox[0][1], boundingBox[1][0], boundingBox[1][1]],
         });
       },

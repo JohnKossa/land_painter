@@ -52,6 +52,7 @@ const state = {
   tiles: new Map(),                   // "level/x/y" -> {ids, canvas, ...}
   basemapUrls: [],                    // tile URL templates from meta (empty = no basemap)
   basemapMaxLevel: 0,                 // deepest level the basemap has; stretched beyond that
+  basemapDesaturate: 0,               // how much color to take out of its tiles (0 to 1)
   viewChanged: 0,                     // when the view last moved (performance.now())
   settleTimer: 0,
   basemap: new Map(),                // "level/x/y" -> {image, loaded}
@@ -276,7 +277,22 @@ function basemapTile(level, x, y, load) {
     const url = state.basemapUrls[(x + y) % state.basemapUrls.length]
       .replace('{z}', level).replace('{x}', x).replace('{y}', y);
     tile = {key, image: new Image(), loaded: false, used: state.tick};
-    tile.image.onload = () => { tile.loaded = true; requestDraw(); };
+    tile.image.onload = () => {
+      // Take some color out, as map.js does, so the street map stays behind the parcel colors.
+      // Done once per tile here rather than on every frame: this map is for slow machines.
+      if (state.basemapDesaturate > 0) {
+        const canvas = document.createElement('canvas');
+        canvas.width = tile.image.naturalWidth;
+        canvas.height = tile.image.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.filter = `saturate(${1 - state.basemapDesaturate})`;
+        ctx.drawImage(tile.image, 0, 0);
+        tile.image.onload = tile.image.onerror = null;
+        tile.image = canvas;  // drawn like the image; the eviction below clears it harmlessly
+      }
+      tile.loaded = true;
+      requestDraw();
+    };
     tile.image.onerror = () => state.bridge.log(`tile error: ${level}/${x}/${y}`);
     tile.image.src = url;
     state.basemap.set(key, tile);
@@ -286,7 +302,9 @@ function basemapTile(level, x, y, load) {
 
 function drawBasemap() {
   if (!state.basemapUrls.length) return;
-  const level = Math.min(tileLevel(), state.basemapMaxLevel);
+  // The level map.js's basemap uses (deck.gl ignores the screen scale): on a high-DPI screen the
+  // parcel tile level would mean half-size labels and four times the tiles from the server.
+  const level = clamp(Math.min(Math.round(state.view.zoom + 1), state.basemapMaxLevel), 0, MAX_LEVEL);
   // Only fetch once the view has settled: scrolling through zoom levels or flying somewhere
   // would otherwise ask for tiles at every level passed, a burst that tile servers
   // (OpenStreetMap's) treat as abuse. Loaded tiles from nearby levels stand in meanwhile.
@@ -674,6 +692,7 @@ window.startMap = async function () {
   const basemap = LP.basemap(meta);
   state.basemapUrls = basemap ? basemap.urls : [];
   state.basemapMaxLevel = basemap ? basemap.maxZoom : 0;
+  state.basemapDesaturate = basemap ? basemap.desaturate || 0 : 0;
   state.palette = meta.palette;
   state.selected = state.selected || meta.selected || 0;
   state.nParts = partNbhd.length;

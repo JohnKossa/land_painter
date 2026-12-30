@@ -34,6 +34,9 @@ OSM_ATTRIBUTION = ('© <a href="https://www.openstreetmap.org/copyright" target=
                    'OpenStreetMap</a> contributors')
 
 DEFAULT_MAX_ZOOM = 19
+# How much color to take out of the basemap (0 = as served, 1 = grayscale), so it stays in the
+# background behind the parcel colors while its labels remain readable.
+DESATURATE = 0.65
 _PLACEHOLDERS = ("{z}", "{x}", "{y}")
 
 
@@ -100,11 +103,14 @@ class BasemapSettings:
 
         ``urls`` are templates with {z}/{x}/{y} left for the page to fill in; ``maxZoom`` is the
         deepest level the source has (the page enlarges those tiles past it rather than asking
-        for levels that do not exist); ``attribution`` is HTML for the map's corner.
+        for levels that do not exist); ``attribution`` is HTML for the map's corner;
+        ``desaturate`` is how much color the page takes out of the tiles (0 to 1).
         """
         if self.source == OSM:
-            return {"urls": [OSM_URL], "maxZoom": OSM_MAX_ZOOM, "attribution": OSM_ATTRIBUTION}
-        if self.source == CUSTOM and not url_problem(self.custom_url):
-            return {"urls": [self.custom_url.strip()], "maxZoom": self.custom_max_zoom,
-                    "attribution": html.escape(self.custom_attribution.strip())}
-        return None
+            config = {"urls": [OSM_URL], "maxZoom": OSM_MAX_ZOOM, "attribution": OSM_ATTRIBUTION}
+        elif self.source == CUSTOM and not url_problem(self.custom_url):
+            config = {"urls": [self.custom_url.strip()], "maxZoom": self.custom_max_zoom,
+                      "attribution": html.escape(self.custom_attribution.strip())}
+        else:
+            return None
+        return {**config, "desaturate": DESATURATE}

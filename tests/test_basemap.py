@@ -23,7 +23,7 @@ def test_custom_round_trips_and_escapes_its_credit_line(tmp_path):
                     "County <GIS> & Imagery").save(path)
     config = BasemapSettings.load(path).page_config()
     assert config == {"urls": ["https://example.com/{z}/{x}/{y}.png?key=abc"], "maxZoom": 18,
-                      "attribution": "County &lt;GIS&gt; &amp; Imagery"}
+                      "attribution": "County &lt;GIS&gt; &amp; Imagery", "desaturate": basemap.DESATURATE}
 
 
 def test_broken_custom_url_falls_back_to_openstreetmap(tmp_path):
