@@ -1,18 +1,19 @@
-"""Neighborhood pop-up: a header (name, counts, rename/delete) over the sections of the land table
-editor and of the metrics."""
+"""Neighborhood pop-up: a header (name, counts, rename/delete) over a board of sections, those of
+the land table editor and of the metrics, with the editor's Apply and Revert below."""
 
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
-    QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -21,6 +22,7 @@ from ..neighborhoods import ROOT
 from ..session import Session
 from .land_table_panel import LandTablePanel
 from .metrics_panel import MetricsPanel
+from .section_board import SectionBoard
 
 MERGE_TOOLTIP = ("Join this neighborhood into another: its parcels and sub-neighborhoods move there "
                  "and it is removed")
@@ -53,31 +55,71 @@ class NeighborhoodPopup(QWidget):
         self.merge.clicked.connect(lambda: self.mergeRequested.emit(self.index))
         self.delete = QPushButton("Delete…")
         self.delete.clicked.connect(lambda: self.deleteRequested.emit(self.index))
+        # In a narrow panel the buttons move into this menu.
+        self._buttons = (rename, split, self.merge, self.delete)
+        self.more = QToolButton()
+        self.more.setText("⋯")
+        self.more.setToolTip("Rename, split, merge or delete this neighborhood")
+        self.more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more.setStyleSheet("QToolButton::menu-indicator { image: none; }")
+        menu = QMenu(self.more)
+        menu.aboutToShow.connect(self._fill_menu)
+        self.more.setMenu(menu)
         header = QHBoxLayout()
         header.addWidget(land_panel.picker, 1)
         header.addWidget(rename)
         header.addWidget(split)
         header.addWidget(self.merge)
         header.addWidget(self.delete)
+        header.addWidget(self.more)
         counts = QHBoxLayout()
         counts.setSpacing(4)
-        counts.addWidget(land_panel.info)
-        counts.addWidget(metrics_panel.sales_info)
+        dot = QLabel("·")
+        for label in (land_panel.info, dot, metrics_panel.sales_info):
+            counts.addWidget(label)
         counts.addStretch()
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(land_panel)
-        splitter.addWidget(metrics_panel)
-        splitter.setSizes([430, 560])
+        # In the order for one column: the score, then what is tuned against it, then the rest.
+        land = [land_panel.rate_section, land_panel.adjustments_section, land_panel.values_section]
+        rest = [metrics_panel.uniformity_section, metrics_panel.allocation_section, metrics_panel.roll_section,
+                metrics_panel.evidence_section]
+        self.board = SectionBoard("neighborhood", [metrics_panel.ratio_section, *land, *rest],
+                                  right=[metrics_panel.ratio_section, *rest])
+        self.board.columnsChanged.connect(self._columns_changed)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
         layout.addLayout(header)
         layout.addLayout(counts)
-        layout.addWidget(splitter, 1)
+        layout.addWidget(self.board, 1)
+        layout.addWidget(land_panel)
+        # Set outright: the header's buttons, which go away when there isn't room, must not
+        # keep the panel from being made narrow enough for them to.
+        self.setMinimumWidth(self.board.column_width + 12)
+        self._columns_changed(self.board.columns)
         # After the buttons, so that it isn't focused (and typed into) when the window opens.
-        QWidget.setTabOrder(self.delete, land_panel.picker)
+        QWidget.setTabOrder(self.delete, self.more)
+        QWidget.setTabOrder(self.more, land_panel.picker)
+
+    def _columns_changed(self, columns: int) -> None:
+        narrow = columns == 1
+        going, coming = (self._buttons, (self.more,)) if narrow else ((self.more,), self._buttons)
+        focused = any(b.hasFocus() for b in going)
+        for button in coming:
+            button.show()
+        if focused:  # hand it over, or it would pass to the name, to be typed into
+            coming[0].setFocus()
+        for button in going:
+            button.hide()
+
+    def _fill_menu(self) -> None:
+        menu = self.more.menu()
+        menu.clear()
+        for button in self._buttons:
+            action = menu.addAction(button.text(), button.click)
+            action.setEnabled(button.isEnabled())
+            action.setToolTip(button.toolTip())
 
     def show_neighborhood(self, index: int) -> None:
         self.index = index

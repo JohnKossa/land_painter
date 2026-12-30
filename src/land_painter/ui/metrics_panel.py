@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFormLayout,
     QHeaderView,
     QLabel,
-    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
-    QWidget,
 )
 
 from .. import format as formats
@@ -31,10 +29,11 @@ from ..metrics import (
 )
 from ..spatial import PERMUTATIONS, SIGNIFICANCE, WINDOW_DAYS, Autocorrelation, K, SpatialTest
 from .colors import BAD, GOOD, MUTED, span, themed
-from .section import Section, SectionStack
+from .section import Section, fit_rows
 
 UNDEFINED = "Undefined"
 ROLL_COLUMN = 3  # evidence table column for the previous roll's land per unit
+EVIDENCE_ROWS = 10  # units shown before the evidence table scrolls
 COVERAGE_COLUMN = 7  # evidence table column for the share of parcels with the unit
 
 
@@ -118,10 +117,14 @@ def banner_html(study: RatioStudy) -> str:
         study, formats.span)  # the banner is dark under either theme, so not the themed one
 
 
-class MetricsPanel(QWidget):
+class MetricsPanel(QObject):
+    """The sections that report on a neighborhood. They are placed by the pop-up, among the
+    land table's, so this has no widget of its own."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.sales_info = QLabel()  # placed in the header, by the pop-up this panel is part of
+        self.sales_info = QLabel()  # placed in the pop-up's header
+        self.sales_info.setToolTip("Sales of the parcels directly in this neighborhood, excluding disqualified ones")
 
         # One row per source of land values (the land tables, and the previous roll when mapped),
         # on the same vacant sales, so they compare head to head.
@@ -131,6 +134,7 @@ class MetricsPanel(QWidget):
         self.ratio_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.ratio_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.ratio_table.verticalHeader().setVisible(False)
+        self.ratio_table.verticalHeader().setDefaultSectionSize(self.ratio_table.fontMetrics().height() + 8)
         self.ratio_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.ratio_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.ratio_table.setToolTip(
@@ -207,6 +211,7 @@ class MetricsPanel(QWidget):
             f"would leave the rest without land value.")
         self.evidence.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.evidence.verticalHeader().setVisible(False)
+        self.evidence.verticalHeader().setDefaultSectionSize(self.evidence.fontMetrics().height() + 8)
         self.evidence.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.evidence.setToolTip(
             "Ranges are min ≤ mean ≤ max. The cost residual (sale price − depreciated cost) is also the land value "
@@ -236,22 +241,8 @@ class MetricsPanel(QWidget):
         self.roll_section = Section("Change from previous roll", "neighborhood.roll_change", form)
         self.roll_section.setToolTip(
             "How far this neighborhood's land values moved from the previous roll's, parcel by parcel "
-            "(new ÷ roll − 1).\nHow well each matches the market is in the ratio study above.")
+            "(new ÷ roll − 1).\nHow well each matches the market is in the land ratio study.")
         self.roll_section.hide()
-
-        body = SectionStack()
-        for section in (self.ratio_section, self.uniformity_section, self.allocation_section, self.roll_section):
-            body.add(section)
-        body.add(self.evidence_section, 1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)  # the sections have their own outline
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # wrap text instead
-        self.evidence.setMinimumHeight(130)
-        scroll.setWidget(body)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
 
     def show_spatial(self, test: SpatialTest | None, pending: bool = False) -> None:
         """The clustering test on its own: it can arrive after the rest (see ``show_metrics``)."""
@@ -263,8 +254,7 @@ class MetricsPanel(QWidget):
                      spatial_pending: bool = False) -> None:
         """``spatial_pending``: the clustering test is still being worked out, and will be
         filled in with ``show_spatial``."""
-        self.sales_info.setText(f"· {m.n_vacant:,} vacant and {m.n_improved:,} improved sales "
-                                "(excluding disqualified)")
+        self.sales_info.setText(f"{m.n_vacant:,} vacant, {m.n_improved:,} improved sales")
         rows = [("Land tables", m.ratio)]
         if m.roll is not None:
             rows.append(("Previous roll", m.roll.roll_ratio))
@@ -312,6 +302,7 @@ class MetricsPanel(QWidget):
             if not e.covers:
                 self.evidence.item(r, COVERAGE_COLUMN).setForeground(QColor(themed(BAD)))
         self.evidence.setColumnHidden(ROLL_COLUMN, m.roll is None)
+        fit_rows(self.evidence, most=EVIDENCE_ROWS, scrolls_sideways=True)
         self.evidence_section.set_summary(f"Best unit: {m.best_unit or UNDEFINED}")
         w = m.weights
         if w.vacant_weight and w.improved_weight:
@@ -357,7 +348,4 @@ class MetricsPanel(QWidget):
                 if stat is not None:
                     item.setForeground(QColor(themed(stat_color(stat, getattr(study, stat)))))
                 table.setItem(r, c, item)
-        # Fit the rows exactly: no scrolling, no empty space
-        height = table.horizontalHeader().height() + 2 * table.frameWidth()
-        height += sum(table.rowHeight(r) for r in range(len(rows)))
-        table.setFixedHeight(height)
+        fit_rows(table)

@@ -79,9 +79,11 @@ from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
 from .number_box import NumberBox
 from .rate_curve import TAIL, RateCurve
-from .section import Section, SectionStack
+from .section import Section, fit_rows
+from .section_board import WheelGuard
 
 MAX_BREAKPOINTS = 12
+ADJUSTMENT_ROWS = (2, 8)  # the fewest and most the adjustments table has room for
 
 
 def curve_text(rate: MarginalRate) -> str:
@@ -1005,6 +1007,9 @@ class AmountSpinBox(NumberBox):
 
 
 class LandTablePanel(QWidget):
+    """The land table editor. Its own widget is the row of buttons (Apply, Revert, …); its
+    sections, the picker and the counts are placed by the pop-up it is part of."""
+
     neighborhoodChosen = Signal(int)
     applyRequested = Signal(int, object)  # neighborhood, LandTable | None
     applyToChildrenRequested = Signal(int)
@@ -1017,10 +1022,10 @@ class LandTablePanel(QWidget):
         self.draft: LandTable | None = None
         self._parcels = np.zeros(0, dtype=np.int64)
 
-        # These two are placed in the header, by the pop-up this panel is part of.
         self.picker = NeighborhoodPicker()
         self.picker.chosen.connect(self.neighborhoodChosen)
         self.info = QLabel()
+        self.info.setToolTip("Parcels directly in this neighborhood, and the neighborhoods under it")
 
         # Shown in place of the editor when there is no table
         self.no_table = QWidget()
@@ -1074,9 +1079,9 @@ class LandTablePanel(QWidget):
         edit.clicked.connect(self._edit_adjustment)
         remove = QPushButton("Remove")
         remove.clicked.connect(self._remove_adjustment)
-        check = QPushButton("Check against market…")
-        check.setToolTip("Is the selected adjustment's amenity premium booked as land or as building, and does it\n"
-                         "match what the market pays? (Land/building allocation test.)")
+        check = QPushButton("Check market…")
+        check.setToolTip("Check against market: is the selected adjustment's amenity premium booked as land or as\n"
+                         "building, and does it match what the market pays? (Land/building allocation test.)")
         check.clicked.connect(self._check_adjustment)
         adj_buttons = QHBoxLayout()
         for b in (add, edit, remove, check):
@@ -1089,7 +1094,7 @@ class LandTablePanel(QWidget):
         a_layout.addWidget(self.adjustments)
         a_layout.addLayout(adj_buttons)
 
-        self.adjustments_section = Section("Adjustments", "neighborhood.adjustments", a_layout)
+        self.adjustments_section = Section("Adjustments", "neighborhood.adjustments", a_layout, self)
 
         ed_layout = QVBoxLayout(self.editor)
         ed_layout.setContentsMargins(0, 0, 0, 0)
@@ -1098,7 +1103,7 @@ class LandTablePanel(QWidget):
         rate_layout = QVBoxLayout()
         rate_layout.addWidget(self.no_table)
         rate_layout.addWidget(self.editor)
-        self.rate_section = Section("Land rate", "neighborhood.land_rate", rate_layout)
+        self.rate_section = Section("Land rate", "neighborhood.land_rate", rate_layout, self)
 
         self.applied_summary = QLabel()
         self.applied_summary.setWordWrap(True)
@@ -1108,9 +1113,9 @@ class LandTablePanel(QWidget):
         s_layout = QFormLayout()
         s_layout.addRow("Applied:", self.applied_summary)
         s_layout.addRow("Draft:", self.draft_summary)
-        self.values_section = Section("Land values", "neighborhood.land_values", s_layout)
+        self.values_section = Section("Land values", "neighborhood.land_values", s_layout, self)
 
-        # Below the sections, so that collapsing them never hides unapplied changes.
+        # Outside the sections, so that collapsing them never hides unapplied changes.
         self.apply_button = QPushButton("Apply")
         self.apply_button.setDefault(True)
         self.apply_button.clicked.connect(self._apply)
@@ -1126,16 +1131,12 @@ class LandTablePanel(QWidget):
         actions.addStretch()
         actions.addWidget(self.remove_table_button)
 
-        sections = SectionStack()
-        sections.add(self.rate_section)
-        sections.add(self.adjustments_section, 1)
-        sections.add(self.values_section)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(sections, 1)
         layout.addLayout(actions)
         layout.addWidget(self.children_button)
 
+        WheelGuard(self).watch(self.unit, self.rate_model, self.breakpoints)
         self.unit.currentIndexChanged.connect(self._edited)
         self.rate.valueChanged.connect(self._rate_edited)
         self.rate_model.currentIndexChanged.connect(self._model_changed)
@@ -1178,8 +1179,8 @@ class LandTablePanel(QWidget):
         self.picker.set_neighborhoods(self.session, self.neighborhood)
         self._parcels = np.flatnonzero(model.assignment == self.neighborhood)
         n_children = len(model.children(self.neighborhood))
-        self.info.setText(f"{len(self._parcels):,} parcels directly in this neighborhood · "
-                          f"{n_children:,} child neighborhood{'s' if n_children != 1 else ''}")
+        children = f" · {n_children:,} {'child' if n_children == 1 else 'children'}" if n_children else ""
+        self.info.setText(f"{len(self._parcels):,} parcels{children}")
         self.children_button.setText("Apply this land table to the child neighborhood" if n_children == 1
                                      else f"Apply this land table to all {n_children:,} child neighborhoods")
         self.children_button.setVisible(n_children > 0)
@@ -1252,6 +1253,7 @@ class LandTablePanel(QWidget):
         for c in (1, 2, 3):
             self.adjustments.resizeColumnToContents(c)
         self.adjustments.setColumnWidth(2, max(self.adjustments.columnWidth(2), 110))
+        fit_rows(self.adjustments, *ADJUSTMENT_ROWS)
 
     def _update_state(self) -> None:
         self._preview_timer.stop()  # whatever was pending is covered by this refresh
@@ -1319,9 +1321,10 @@ class LandTablePanel(QWidget):
         self.breakpoints.setRange(0, MAX_BREAKPOINTS)
         self.breakpoints.setToolTip("A breakpoint that is added lands on the curve, so nothing changes until you "
                                     "move it.\nRemoving takes out the selected breakpoint, or the last.")
-        self.show_vacant = QCheckBox("Vacant sales")
-        self.show_improved = QCheckBox("Improved sales")
-        self.show_improved.setToolTip("Sale price less depreciated cost")
+        self.show_vacant = QCheckBox("Vacant")
+        self.show_vacant.setToolTip("Show vacant sales")
+        self.show_improved = QCheckBox("Improved")
+        self.show_improved.setToolTip("Show improved sales: sale price less depreciated cost")
         self.log_size = QCheckBox("Log size")
         for box in (self.show_vacant, self.show_improved):
             box.setChecked(True)

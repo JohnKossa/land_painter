@@ -3,9 +3,10 @@
 The app's windows nest as dock > panel > section. A :class:`Section` is a title bar with a
 ▼/▶ that folds the content beneath it away; folded, its title bar can carry a short summary,
 so the key figures stay readable. A :class:`SectionStack` is a column of them, with no gaps.
+A panel's sections are laid out by a ``SectionBoard`` (``section_board.py``).
 
-Which sections are collapsed is remembered per computer, by each section's key, as the map
-settings are (see ``map/renderer.py``).
+Which sections are collapsed, and how each board is arranged, is remembered per computer by
+the sections' keys, as the map settings are (see ``map/renderer.py``).
 """
 
 from __future__ import annotations
@@ -14,14 +15,23 @@ import json
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPalette, QPolygonF
-from PySide6.QtWidgets import QAbstractButton, QLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QLabel,
+    QLayout,
+    QSizePolicy,
+    QTableWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 ARROW = 9  # px, the ▼/▶
 PAD = 6  # px, around the arrow and at the ends of the title bar
+GRIP = 8  # px, the dots that mark a title bar as one to drag by
 MARGINS = (8, 5, 8, 6)  # around a section's content
-OUTWEIGH = 10_000  # a stretching section's share of spare height, to 1 for the space below them all
 
 
 def settings_path() -> Path:
@@ -29,26 +39,65 @@ def settings_path() -> Path:
     return (Path(base) if base else Path.home() / ".local" / "share") / "LandPainter" / "sections.json"
 
 
-def load_collapsed(path: Path | None = None) -> set[str]:
-    """The keys of the sections last left collapsed."""
+def _read() -> dict:
     try:
-        data = json.loads((path or settings_path()).read_text(encoding="utf-8"))
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
-    keys = data.get("collapsed") if isinstance(data, dict) else None
-    return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
-def save_collapsed(key: str, collapsed: bool, path: Path | None = None) -> None:
-    """Remember one section's state, leaving the others' as saved."""
-    path = path or settings_path()
-    keys = load_collapsed(path)
-    keys = keys | {key} if collapsed else keys - {key}
+def _write(data: dict) -> None:
+    path = settings_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"collapsed": sorted(keys)}), encoding="utf-8")
+        path.write_text(json.dumps(data), encoding="utf-8")
     except OSError:
         pass  # a state that cannot be saved still holds for this run
+
+
+def _strings(value) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def load_collapsed() -> set[str]:
+    """The keys of the sections last left collapsed."""
+    return set(_strings(_read().get("collapsed")))
+
+
+def save_collapsed(key: str, collapsed: bool) -> None:
+    """Remember one section's state, leaving everything else as saved."""
+    data = _read()
+    keys = set(_strings(data.get("collapsed")))
+    _write({**data, "collapsed": sorted(keys | {key} if collapsed else keys - {key})})
+
+
+def load_layout(board: str) -> tuple[list[str], list[str]] | None:
+    """A board's saved arrangement: the section keys in order, and those in the right column."""
+    layouts = _read().get("layouts")
+    layout = layouts.get(board) if isinstance(layouts, dict) else None
+    return (_strings(layout.get("order")), _strings(layout.get("right"))) if isinstance(layout, dict) else None
+
+
+def save_layout(board: str, layout: tuple[list[str], list[str]] | None) -> None:
+    """Remember a board's arrangement; None forgets it, for the default one."""
+    data = _read()
+    layouts = data.get("layouts")
+    layouts = {k: v for k, v in layouts.items() if k != board} if isinstance(layouts, dict) else {}
+    if layout is not None:
+        layouts[board] = {"order": layout[0], "right": layout[1]}
+    _write({**data, "layouts": layouts})
+
+
+def fit_rows(table: QTableWidget, least: int = 1, most: int | None = None, scrolls_sideways: bool = False) -> None:
+    """Make ``table`` just as tall as its rows, between ``least`` and ``most`` of them (it
+    scrolls beyond that), so that it neither wastes height nor scrolls within a scrolling panel."""
+    rows = [table.rowHeight(r) for r in range(table.rowCount())][:most]
+    rows += [table.verticalHeader().defaultSectionSize()] * (least - len(rows))
+    height = table.horizontalHeader().sizeHint().height() + 2 * table.frameWidth() + sum(rows)
+    if scrolls_sideways:
+        height += table.horizontalScrollBar().sizeHint().height()
+    table.setFixedHeight(height)
 
 
 def blend(a: QColor, b: QColor, share: float) -> QColor:
@@ -62,11 +111,21 @@ def edge_color(palette: QPalette) -> QColor:
 
 class SectionTitle(QAbstractButton):
     """The title bar: ▼ (open) or ▶ (collapsed), the title, and the summary while collapsed.
-    All of it is the button. The arrow is drawn, since some fonts show ▶ as an emoji."""
+    All of it is the button. The arrow is drawn, since some fonts show ▶ as an emoji.
+
+    When ``movable`` it is also what the section is dragged by: ``dragged`` follows the cursor
+    (in screen coordinates), then comes ``dropped``, or ``dragCancelled`` on Esc."""
+
+    dragged = Signal(QPoint)
+    dropped = Signal()
+    dragCancelled = Signal()
 
     def __init__(self, title: str, parent=None):
         super().__init__(parent)
         self.summary = ""
+        self.movable = False
+        self._pressed: QPoint | None = None  # where a press that may become a drag began
+        self._dragging = False
         self.setText(title)
         self.setCheckable(True)  # checked: open
         self.setChecked(True)
@@ -80,28 +139,86 @@ class SectionTitle(QAbstractButton):
 
     def sizeHint(self) -> QSize:
         metrics = self.fontMetrics()
-        return QSize(metrics.horizontalAdvance(self.text()) + ARROW + 3 * PAD, metrics.height() + 7)
+        return QSize(self._text_start() + metrics.horizontalAdvance(self.text()) + PAD, metrics.height() + 7)
 
     minimumSizeHint = sizeHint
+
+    def _text_start(self) -> int:
+        return (GRIP if self.movable else 0) + ARROW + 2 * PAD
+
+    # --- Dragging ------------------------------------------------------------------------------
+
+    def mousePressEvent(self, event) -> None:
+        if self.movable and event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = event.globalPosition().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        at = event.globalPosition().toPoint()
+        if not self._dragging:
+            if (self._pressed is None
+                    or (at - self._pressed).manhattanLength() < QApplication.startDragDistance()):
+                super().mouseMoveEvent(event)
+                return
+            self._dragging = True
+            self.setDown(False)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.grabKeyboard()  # for Esc
+            self.update()
+        self.dragged.emit(at)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._pressed = None
+        if self._dragging:
+            self._stop_dragging()
+            self.dropped.emit()  # and no click: the section stays open or collapsed
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if self._dragging:
+            if event.key() == Qt.Key.Key_Escape:
+                self._pressed = None
+                self._stop_dragging()
+                self.dragCancelled.emit()
+            return
+        super().keyPressEvent(event)
+
+    def _stop_dragging(self) -> None:
+        self._dragging = False
+        self.releaseKeyboard()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update()
+
+    # --- Drawing -------------------------------------------------------------------------------
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         palette = self.palette()
         window, ink = palette.color(QPalette.ColorRole.Window), palette.color(QPalette.ColorRole.WindowText)
-        painter.fillRect(self.rect(), blend(window, ink, 0.20 if self.underMouse() else 0.13))
+        fill = blend(window, ink, 0.20 if self.underMouse() else 0.13)
+        if self._dragging:
+            fill = blend(fill, palette.color(QPalette.ColorRole.Highlight), 0.45)
+        painter.fillRect(self.rect(), fill)
         if self.isChecked():
             painter.setPen(edge_color(palette))
             painter.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(ink)
         x, y, half = PAD + ARROW / 2, self.height() / 2, ARROW / 2
+        if self.movable:
+            painter.setBrush(blend(ink, window, 0.5))
+            for dx in (0, 3):
+                for dy in (-3, 0, 3):
+                    painter.drawEllipse(QPointF(PAD - 1 + dx, y + dy), 0.9, 0.9)
+            x += GRIP
+        painter.setBrush(ink)
         shape = ([(-half, -half * .8), (half, -half * .8), (0, half * .9)] if self.isChecked()
                  else [(-half * .8, -half), (-half * .8, half), (half * .9, 0)])
         painter.drawPolygon(QPolygonF([QPointF(x + dx, y + dy) for dx, dy in shape]))
 
-        text = self.rect().adjusted(ARROW + 2 * PAD, 0, -PAD, 0)
+        text = self.rect().adjusted(self._text_start(), 0, -PAD, 0)
         painter.setPen(ink)
         painter.drawText(text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.text())
         if self.summary and not self.isChecked():
@@ -173,18 +290,39 @@ class Section(QWidget):
 
 
 class SectionStack(QWidget):
-    """Sections one under another without gaps, sharing their edges."""
+    """Sections one under another without gaps, sharing their edges. ``when_empty`` is said in
+    place of the sections when there are none to see."""
 
-    def __init__(self, parent=None):
+    def __init__(self, when_empty: str = "", parent=None):
         super().__init__(parent)
+        self.sections: list[Section] = []
+        self._hint = QLabel(when_empty)
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setWordWrap(True)
+        self._hint.setEnabled(False)
+        self._hint.setContentsMargins(*MARGINS)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 1, 0, 0)  # room for the top edge
         self._layout.setSpacing(0)
-        self._layout.addStretch(1)  # spare height goes below the sections, unless one asks for it
+        self._layout.addWidget(self._hint)
+        self._layout.addStretch(1)  # spare height goes below the sections
 
-    def add(self, section: Section, stretch: int = 0) -> None:
-        """Add a section at the bottom. One with ``stretch`` takes up spare height while open."""
-        self._layout.insertWidget(self._layout.count() - 1, section, stretch * OUTWEIGH)
+    def set_sections(self, sections: list[Section]) -> None:
+        """Show these, in this order; a section in another stack moves here."""
+        if sections != self.sections or any(s.parentWidget() is not self for s in sections):
+            self.sections = list(sections)
+            for i, section in enumerate(sections):
+                hidden = section.isHidden() and section.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide)
+                self._layout.insertWidget(i, section)
+                section.setVisible(not hidden)  # at once: a widget given a new parent is hidden until told
+        self.show_hint()
+
+    def show_hint(self) -> None:
+        self._hint.setVisible(not self.shown())
+
+    def shown(self) -> list[Section]:
+        """The sections not hidden, top to bottom."""
+        return [s for s in self.sections if not s.isHidden()]
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

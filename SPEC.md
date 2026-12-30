@@ -258,10 +258,12 @@ Map panel should have an unobtrusive but always-present current land ratio study
 
 User should be able to click a neighborhood and have a pop-up that allows them to edit the land table for that neighborhood and also presents the metrics, tests, and evidence at a glance.
 * The pop-up is a floating window that opens beside the click and follows later clicks; it can be docked into the main window. Opening on click can be turned off (View menu).
-* A header shows the neighborhood's name (a searchable picker), its parcel and sale counts, and Rename, Split, Merge and Delete. Below it, the land table editor and the metrics and evidence are side by side.
-* Both sides are divided into **sections**: Land rate, Adjustments and Land values; Land ratio study, Uniformity, Land allocation, Change from previous roll, and Evidence. Each section has a title bar that collapses it (▼ open, ▶ collapsed). A collapsed section shows its key figures in the title bar. Which sections are collapsed is remembered per computer, across neighborhoods and restarts.
+* A header shows the neighborhood's name (a searchable picker), its parcel and sale counts, and Rename, Split, Merge and Delete (in a ⋯ menu when the panel is narrow). Below it are the land table editor, the metrics and the evidence.
+* These are divided into **sections**: Land rate, Adjustments and Land values; Land ratio study, Uniformity, Land allocation, Change from previous roll, and Evidence. Each section has a title bar that collapses it (▼ open, ▶ collapsed). A collapsed section shows its key figures in the title bar. Which sections are collapsed is remembered per computer, across neighborhoods and restarts.
+* The sections are in one column when the panel is narrow and two when it is wide. Only the user changes the width: collapsing or moving a section never resizes the panel or changes the number of columns.
+* Sections are dragged by their title bars to reorder them or, with two columns, to move them across. A title bar's context menu does the same, and has Collapse all, Expand all and Reset section order. The arrangement is one order plus which sections are on the right, so it carries over between widths. It's remembered per computer.
 * Apply, Revert and Remove land table sit below the sections, so they're always visible.
-* Terminology: windows nest as dock, then panel, then section. Use "section" for any titled box within a panel.
+* Terminology: windows nest as dock, then panel, then section. A panel's sections are laid out by a section board. Use "section" for any titled box within a panel.
 
 User should be able to shift click and drag to lasso parcels within the currently selected neighborhood to form a new sub-neighborhood, and ctrl+shift click and drag to reassign lassoed parcels from any neighborhood into the selected one. Neighborhood splits are done by parcel lasso: any parcel the lasso touches or crosses becomes part of the new neighborhood (parcels are never split).
 
