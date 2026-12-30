@@ -92,6 +92,7 @@ from ..data.review import (
 )
 from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect, read_columns
 from ..format import number
+from . import recent
 from .colors import AMBER, GREEN, MUTED, RED, themed
 from .tasks import run_with_progress
 
@@ -433,7 +434,9 @@ class FilesPage(QWizardPage):
         self.completeChanged.emit()
 
     def _add_clicked(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Add data files", "", FILE_FILTER)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add data files", recent.folder(recent.DATA), FILE_FILTER)
+        if paths:
+            recent.remember_folder(recent.DATA, paths[0])
         self.add_files(paths)
 
     def _remove_clicked(self) -> None:
@@ -446,7 +449,7 @@ class FilesPage(QWizardPage):
     def _open_session(self) -> None:
         from .session_files import SESSION_FILTER
 
-        path = QFileDialog.getOpenFileName(self, "Open session", "", SESSION_FILTER)[0]
+        path = QFileDialog.getOpenFileName(self, "Open session", recent.folder(recent.SESSIONS), SESSION_FILTER)[0]
         if path:
             self._wizard.session_path = path
             self._wizard.reject()

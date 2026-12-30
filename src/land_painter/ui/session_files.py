@@ -16,6 +16,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from ..session import SESSION_SUFFIX, Session
+from . import recent
 from .tasks import run_with_progress
 
 SESSION_FILTER = f"Land Painter session (*{SESSION_SUFFIX})"
@@ -36,8 +37,31 @@ class SessionFilesMixin:
 
         if not self._can_discard():
             return
-        path = QFileDialog.getOpenFileName(self, "Open session", "", SESSION_FILTER)[0]
+        path = QFileDialog.getOpenFileName(self, "Open session", recent.folder(recent.SESSIONS), SESSION_FILTER)[0]
         if path:
+            self._replace_with(open_session(path, self))
+
+    def _fill_recent_menu(self) -> None:
+        """List the recent sessions but this one, as they are now: other windows change them too."""
+        menu, sessions = self.recent_menu, recent.others(self.session.path)
+        gone = recent.missing(sessions)
+        menu.clear()
+        for session in sessions:
+            away = session.path in gone
+            name = session.name.replace("&", "&&")
+            where = "File not found" if away else session.folder.replace("&", "&&")
+            entry = menu.addAction(f"{name}\t{where}", lambda path=session.path: self._open_recent(path))
+            entry.setToolTip(session.path)
+            entry.setEnabled(not away)
+        if not sessions:
+            menu.addAction("No other recent sessions").setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Clear This List", recent.clear).setEnabled(bool(sessions))
+
+    def _open_recent(self, path: str) -> None:
+        from ..app import open_session
+
+        if self._can_discard():
             self._replace_with(open_session(path, self))
 
     def _can_discard(self) -> bool:
@@ -68,12 +92,14 @@ class SessionFilesMixin:
             self.statusBar().showMessage("Changes are saved automatically once a session has a file", 5000)
 
     def _save_as(self) -> bool:
-        path = QFileDialog.getSaveFileName(self, "Save session", "", SESSION_FILTER)[0]
+        at = str(self.session.path or recent.folder(recent.SESSIONS))
+        path = QFileDialog.getSaveFileName(self, "Save session", at, SESSION_FILTER)[0]
         if not path:
             return False
         if not path.lower().endswith(SESSION_SUFFIX):
             path += SESSION_SUFFIX
         self.session.save_as(path)
+        recent.add(path, self.session.layer.n_parcels)
         self._refresh_chrome()
         self.statusBar().showMessage(f"Saved to {path}", 5000)
         return True
@@ -119,7 +145,8 @@ class SessionFilesMixin:
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
             if answer != QMessageBox.StandardButton.Yes:
                 return
-        default = (self.session.path.with_suffix("") if self.session.path else Path("land_painter_export"))
+        name = self.session.path.stem if self.session.path else "land_painter_export"
+        default = Path(recent.folder(recent.EXPORTS) or (self.session.path.parent if self.session.path else "")) / name
         path, chosen = QFileDialog.getSaveFileName(
             self, "Export parcels and land tables", f"{default}_export.parquet",
             "Parquet (*.parquet);;CSV (*.csv)")
@@ -128,6 +155,7 @@ class SessionFilesMixin:
         suffix = ".csv" if chosen.startswith("CSV") else ".parquet"
         if Path(path).suffix.lower() not in (".csv", ".parquet"):
             path += suffix
+        recent.remember_folder(recent.EXPORTS, path)
         companions = [p for p in output_paths(path)[1:] if p.exists()]
         if companions:
             names = "".join(f"<li>{p.name}</li>" for p in companions)

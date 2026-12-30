@@ -278,6 +278,8 @@ User actions (boundary changes, land table edits, sale flags, reconciliation cho
 
 * The session file (`.lpsession`) is a SQLite database holding the action journal and references to the input files; inputs are not copied into it. Opening a session reloads the inputs and replays the journal.
 * A fingerprint of the parcel keys is stored; opening a session against a different or modified parcel file is refused. Likewise for the sales (key, price, date of every sale), since sale flags are tied to specific sales. If an input file has moved, the app looks beside the session file, then asks the user to locate it.
+* The app starts with a window of recent sessions (the last 10 opened or saved), with New session and Open. With none, it is skipped and the upload wizard opens. File > Open Recent lists them too. A session whose file is gone is marked and can be taken off the list; taking one off never deletes a file. Cancelling the wizard, or a session that fails to open, comes back to the start window.
+* File dialogs open in the folder last used for that kind of file: sessions, data, or exports. These and the recent sessions are remembered per computer.
 * A new session is unsaved until "Save As". After that, every action is written to the file as it happens.
 * Undo/redo is linear: a new action after an undo discards the redo history. Undo history survives closing and reopening the session.
 
