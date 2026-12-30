@@ -11,6 +11,10 @@ def _isolated_app_data(tmp_path_factory):
     under %LOCALAPPDATA%\\LandPainter)."""
     previous = os.environ.get("LOCALAPPDATA")
     os.environ["LOCALAPPDATA"] = str(tmp_path_factory.mktemp("localappdata"))
+    # No street map: a test window that draws must not fetch tiles from OpenStreetMap.
+    from land_painter.map.basemap import NONE, BasemapSettings
+
+    BasemapSettings(source=NONE).save()
     yield
     if previous is None:
         del os.environ["LOCALAPPDATA"]

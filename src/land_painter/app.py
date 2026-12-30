@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import time
 from pathlib import Path
 
@@ -27,7 +26,7 @@ from .data.config import DEPRECIATED_COST
 from .data.dataset import build_dataset
 from .data.review import DataError
 from .data.sources import FILE_FILTER
-from .map import MapView
+from .map import MapView, basemap
 from .map import renderer as map_renderer
 from .neighborhoods import ROOT
 from .sales import DISQUALIFIED, KNOWN_GOOD, UNFLAGGED, sale_land_ratios
@@ -40,19 +39,9 @@ from .ui.tasks import LatestOnly, run_with_progress
 
 SALE_COLORS = {UNFLAGGED: (240, 240, 240, 255), KNOWN_GOOD: (152, 195, 121, 255), DISQUALIFIED: (224, 108, 117, 255)}
 
-# TEMPORARY online basemap (see SPEC.md lines 11, 33 — the shipping app uses a
-# local, offline basemap). Carto "Positron" raster tiles, keyed by the API key
-# in CARTO_API_KEY_ENV so the shared key stays out of source. No key -> no URLs
-# -> the map draws no basemap. {z}/{x}/{y} are left for deck.gl to substitute.
-CARTO_API_KEY_ENV = "LAND_PAINTER_CARTO_KEY"
+def _basemap_config() -> dict | None:
+    return basemap.BasemapSettings.load().page_config()
 
-
-def _basemap_urls() -> list[str]:
-    key = os.environ.get(CARTO_API_KEY_ENV, "").strip()
-    if not key:
-        return []
-    return [f"https://{sub}.basemaps.cartocdn.com/light_all/{{z}}/{{x}}/{{y}}.png?key={key}"
-            for sub in ("a", "b", "c", "d")]
 
 _windows: list[MainWindow] = []  # keep top-level windows alive
 
@@ -120,7 +109,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self.banner.setToolTip("Highlighted when outside IAAO ranges: median 0.90–1.10, COD ≤ 25 (vacant land), "
                                "PRD 0.98–1.03, PRB −0.05–0.05")
         self.map = MapView()
-        self.map_controller = MapController(self.map, session, _basemap_urls)
+        self.map_controller = MapController(self.map, session, _basemap_config)
         # Sale points depend only on the shown set, so a flag-only change (which bumps
         # colors) does not rebuild them; colors are cheap and always rebuilt.
         self.map_controller.provide_sales(
@@ -389,10 +378,70 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         if forced is not None:  # set machine-wide: the menu would be overruled
             menu.setEnabled(False)
             menu.setTitle(f"Map Renderer (set to {forced} by {map_renderer.ENV})")
+        self._build_basemap_menu(view)
         act = QAction("Copy Map &Diagnostics", self)
         act.setStatusTip("Copy how the map is being drawn on this computer, to send to support")
         act.triggered.connect(self._copy_map_diagnostics)
         view.addAction(act)
+
+    def _build_basemap_menu(self, view) -> None:
+        """View > Basemap: the street map beneath the parcels (see map/basemap.py)."""
+        menu = view.addMenu("Basemap")
+        group = self.basemap_group = QActionGroup(self)
+        self.basemap_actions: dict[str, QAction] = {}
+        for choice, text, tip in (
+                (basemap.OSM, "&OpenStreetMap", "Street map from OpenStreetMap (needs an internet connection)"),
+                (basemap.NONE, "&None", "No street map: parcels on a plain background"),
+                (basemap.CUSTOM, "&Custom Tile Source…",
+                 "Use another {z}/{x}/{y} tile service, such as county imagery")):
+            act = QAction(text, self)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            act.setStatusTip(tip)
+            act.triggered.connect(lambda _checked, choice=choice: self._set_basemap(choice))
+            group.addAction(act)
+            menu.addAction(act)
+            self.basemap_actions[choice] = act
+        self.basemap_actions[basemap.BasemapSettings.load().source].setChecked(True)
+
+    def _set_basemap(self, choice: str) -> None:
+        settings = basemap.BasemapSettings.load()
+        if choice == basemap.CUSTOM and not self._ask_custom_basemap(settings):
+            self.basemap_actions[settings.source].setChecked(True)  # cancelled: put the check back
+            return
+        settings.source = choice
+        settings.save()
+        self.map.start()  # the page picks its state back up from the map controller
+
+    def _ask_custom_basemap(self, settings: basemap.BasemapSettings) -> bool:
+        """Ask for a custom tile source, filling in ``settings``. False if the user cancels."""
+        url = settings.custom_url
+        while True:
+            url, ok = QInputDialog.getText(
+                self, "Custom Tile Source",
+                "Tile address, with {z}, {x} and {y} where the zoom, column and row go:\n"
+                "e.g. https://example.com/tiles/{z}/{x}/{y}.png\n\n"
+                "You are responsible for following the tile provider's terms of use.",
+                text=url)
+            if not ok:
+                return False
+            problem = basemap.url_problem(url)
+            if not problem:
+                break
+            QMessageBox.warning(self, "Custom Tile Source", problem)
+        zoom, ok = QInputDialog.getInt(
+            self, "Custom Tile Source", "Deepest zoom level the source has (OpenStreetMap's is 19):",
+            settings.custom_max_zoom, 0, 24)
+        if not ok:
+            return False
+        attribution, ok = QInputDialog.getText(
+            self, "Custom Tile Source", "Credit line the provider asks you to show on the map:",
+            text=settings.custom_attribution)
+        if not ok:
+            return False
+        settings.custom_url, settings.custom_max_zoom = url.strip(), zoom
+        settings.custom_attribution = attribution.strip()
+        return True
 
     def _set_map_renderer(self, choice: str) -> None:
         # Choosing is also how to try the GPU again after Automatic gave up on it.

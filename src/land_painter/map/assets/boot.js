@@ -20,6 +20,13 @@ const LP = (() => {
     // Data URLs are per map view (several windows can be open at once); see map/scheme.py.
     DATA_URL: `app://data/${params.get('view')}/`,
     setStatus(text) { statusEl.textContent = text; },
+    // The basemap from meta ({urls, maxZoom, attribution} or null); shows its credit line.
+    // The attribution is HTML built in Python (map/basemap.py), where custom text is escaped.
+    basemap(meta) {
+      const basemap = meta.basemap && meta.basemap.urls && meta.basemap.urls.length ? meta.basemap : null;
+      document.getElementById('attribution').innerHTML = basemap ? basemap.attribution || '' : '';
+      return basemap;
+    },
     async fetchArray(name, Type, options) {
       const response = await fetch(lp.DATA_URL + name, options);
       if (!response.ok) throw new Error(`fetch ${name}: ${response.status}`);

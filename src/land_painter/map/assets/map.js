@@ -17,15 +17,9 @@ const ALPHA_FOCUS = 230;
 const ALPHA_UNFOCUSED = 18;
 const FIT_MAX_ZOOM = 18;
 
-// TEMPORARY: online basemap for testing. The SPEC mandates a local, offline
-// basemap (PMTiles); this online source is a testing-phase convenience and must
-// be swapped for local tiles before the app ships. See SPEC.md lines 11, 33.
-//
-// The basemap tile URLs come from Python via meta.basemap (Carto "Positron",
-// light, OSM-derived). The URLs carry the Carto API key, so they are built in
-// Python from an env var and never hard-coded here. If no key is configured the
-// list is empty and no basemap is drawn.
-const BASEMAP_MAX_ZOOM = 20;
+// The basemap (tile URL templates, deepest zoom, credit line) comes from Python via
+// meta.basemap; see map/basemap.py. Null means no basemap is drawn.
+const BASEMAP_DEBOUNCE_MS = 200;
 
 const state = {
   bridge: null,
@@ -35,7 +29,7 @@ const state = {
   outlineData: null,
   positions: null,    // Float64Array of all vertices (kept for highlight outlines)
   salesData: null,    // binary data for sale points, or null
-  basemap: [],        // basemap tile URL templates from meta (empty = no basemap)
+  basemap: null,      // {urls, maxZoom, attribution} from meta, or null for no basemap
   highlight: [],      // [{path}] outlines of the highlighted parcel
   partNbhd: null,     // Uint16Array, neighborhood index per part
   focus: null,        // Uint8Array per part (1 = focused), or null when nothing is focused
@@ -81,13 +75,16 @@ function render() {
   const layers = [];
   // Basemap first so it sits beneath the parcels. Not pickable, so clicks and
   // the hover cursor still resolve to parcels and sales above it. Omitted
-  // entirely when no basemap URL (and key) was supplied.
-  if (state.basemap.length) {
+  // entirely when there is no basemap. Past maxZoom the deepest tiles are enlarged.
+  if (state.basemap) {
     layers.push(new TileLayer({
       id: 'basemap',
-      data: state.basemap,
+      data: state.basemap.urls,
       minZoom: 0,
-      maxZoom: BASEMAP_MAX_ZOOM,
+      maxZoom: state.basemap.maxZoom,
+      // Fetch only once the view has settled: a fly-to otherwise asks for tiles at every zoom
+      // level it passes through, a burst that tile servers (OpenStreetMap's) treat as abuse.
+      debounceTime: BASEMAP_DEBOUNCE_MS,
       tileSize: 256,
       onTileError: (err) => state.bridge.log(`tile error: ${(err && err.message) || err}`),
       renderSubLayers: (props) => {
@@ -231,7 +228,7 @@ function onSelectionChanged(index) {
 async function loadData() {
   const t0 = performance.now();
   const meta = await (await fetch(DATA_URL + 'meta')).json();
-  state.basemap = meta.basemap || [];
+  state.basemap = LP.basemap(meta);
   const [positions, starts, ringStarts, indices, partNbhd, focus] = await Promise.all([
     fetchArray('positions', Float64Array),
     fetchArray('starts', Uint32Array),

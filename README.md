@@ -88,8 +88,9 @@ uv run land-painter
 ## Notes & status
 
 - **Windows only** for now.
-- Runs **offline**. An optional street-map backdrop (via a Carto key) can be enabled — see
-  QUICKSTART — and a bundled offline basemap is planned to replace it.
+- Runs **offline**, except for the street-map backdrop: OpenStreetMap tiles viewed live, or any
+  `{z}/{x}/{y}` tile source, or none (**View > Basemap**; see QUICKSTART). An offline basemap is
+  planned.
 - **Sale prices are assumed already time-adjusted** by you; the app does not time-adjust.
 - Actively developed and in usability testing — expect rough edges.
 

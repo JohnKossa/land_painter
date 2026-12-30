@@ -15,7 +15,6 @@ const {DATA_URL, fetchArray, setStatus} = LP;
 const TILE = 256;
 const TILE_PIXELS = TILE * TILE;
 const MAX_LEVEL = 20;          // deepest parcel tile Python draws; stretched beyond that
-const BASEMAP_MAX_LEVEL = 20;
 const STAND_IN_LEVELS = 6;     // how far up to look for a loaded tile to stretch meanwhile
 const MAX_ZOOM = 22;
 const OUTLINE_MIN_ZOOM = 15;
@@ -28,6 +27,7 @@ const FIT_MAX_ZOOM = 18;
 const BACKGROUND = '#dfe3e6';
 const KEPT_TILES = 160;        // 256 kB of numbers each, plus a painted canvas
 const KEPT_BASEMAP = 300;
+const BASEMAP_SETTLE_MS = 200;  // the view must be still this long before basemap tiles are fetched
 const MANY_SALES = 4000;       // above this, sale points are drawn plainly and only when the map rests
 const CLICK_SLOP = 4;          // a press that moves less than this many pixels is a click
 const SALE_RADIUS = 4;
@@ -50,8 +50,11 @@ const state = {
   view: {x: 0.5, y: 0.5, zoom: 0},    // center in world units (0..1), zoom as deck.gl counts it
   bounds: null,                       // world [west, north, east, south] of the parcels
   tiles: new Map(),                   // "level/x/y" -> {ids, canvas, ...}
-  basemapUrls: [],
-  basemap: new Map(),                 // "level/x/y" -> {image, loaded}
+  basemapUrls: [],                    // tile URL templates from meta (empty = no basemap)
+  basemapMaxLevel: 0,                 // deepest level the basemap has; stretched beyond that
+  viewChanged: 0,                     // when the view last moved (performance.now())
+  settleTimer: 0,
+  basemap: new Map(),                // "level/x/y" -> {image, loaded}
   nParts: 0,
   partNbhd: null,                     // Uint16Array, neighborhood index per part
   focus: null,                        // Uint8Array per part (1 = focused), or null
@@ -101,6 +104,10 @@ function setView(x, y, zoom) {
   state.view.zoom = clamp(zoom, 0, MAX_ZOOM);
   state.view.x = clamp(x, 0, 1);
   state.view.y = clamp(y, 0, 1);
+  // Basemap tiles wait until the view has been still a moment (see drawBasemap); draw again then.
+  state.viewChanged = performance.now();
+  clearTimeout(state.settleTimer);
+  state.settleTimer = setTimeout(requestDraw, BASEMAP_SETTLE_MS + 10);
   requestDraw();
 }
 
@@ -279,9 +286,13 @@ function basemapTile(level, x, y, load) {
 
 function drawBasemap() {
   if (!state.basemapUrls.length) return;
-  const level = Math.min(tileLevel(), BASEMAP_MAX_LEVEL);
+  const level = Math.min(tileLevel(), state.basemapMaxLevel);
+  // Only fetch once the view has settled: scrolling through zoom levels or flying somewhere
+  // would otherwise ask for tiles at every level passed, a burst that tile servers
+  // (OpenStreetMap's) treat as abuse. Loaded tiles from nearby levels stand in meanwhile.
+  const load = !state.flight && performance.now() - state.viewChanged >= BASEMAP_SETTLE_MS;
   for (const {x, y} of visibleTiles(level)) {
-    const tile = basemapTile(level, x, y, !state.flight);
+    const tile = basemapTile(level, x, y, load);
     const [left, top, w, h] = tileRect(level, x, y);
     if (tile && tile.loaded) {
       tile.used = state.tick;
@@ -660,7 +671,9 @@ window.startMap = async function () {
     meta.focus ? fetchArray(`focus?v=${meta.focus}`, Uint8Array) : null,
   ]);
   bridge.reportTiming('fetch', performance.now() - t0);
-  state.basemapUrls = meta.basemap || [];
+  const basemap = LP.basemap(meta);
+  state.basemapUrls = basemap ? basemap.urls : [];
+  state.basemapMaxLevel = basemap ? basemap.maxZoom : 0;
   state.palette = meta.palette;
   state.selected = state.selected || meta.selected || 0;
   state.nParts = partNbhd.length;

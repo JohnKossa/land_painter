@@ -19,11 +19,13 @@ from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, qWebEngineChromiumVersion
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+from . import basemap
 from . import renderer as rendering
 from .scheme import SCHEME, AppSchemeHandler
 
 # Cap on the on-disk basemap tile cache. Tiles are small; this holds plenty.
 HTTP_CACHE_MAX_BYTES = 256 * 1024 * 1024  # 256 MB
+USER_AGENT_APP = "LandPainter/0.1 (+https://github.com/JohnKossa/land_painter)"
 
 # How long the page may stay silent before the map is taken to have failed: first until its
 # script answers at all, then between signs of progress until the first picture is drawn.
@@ -43,7 +45,8 @@ def _shared_profile() -> tuple[QWebEngineProfile, AppSchemeHandler]:
     A named profile is persistent (the default profile is off-the-record and caches
     only in memory, so every launch would re-download every basemap tile). A disk
     HTTP cache lets Chromium serve already-seen tiles straight from disk between
-    runs, keeping us within the shared Carto key's budget.
+    runs, honoring the tile server's caching headers, as OpenStreetMap's tile policy asks
+    (see basemap.py).
 
     It must be shared: two live profiles with the same storage name contend for the
     same on-disk data, and the second one's page never finishes loading. That is
@@ -59,8 +62,12 @@ def _shared_profile() -> tuple[QWebEngineProfile, AppSchemeHandler]:
         profile.setCachePath(str(cache_dir))
         profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
         profile.setHttpCacheMaximumSize(HTTP_CACHE_MAX_BYTES)
-        # Identify the app to basemap tile servers, as their usage policies ask.
-        profile.setHttpUserAgent(f"{profile.httpUserAgent()} LandPainter/0.1")
+        # Identify the app to basemap tile servers. OpenStreetMap's tile policy asks for a
+        # User-Agent that names the app and says never to impersonate a browser; the engine's
+        # own is a full Chrome one, which tile servers can take for a website stripping its
+        # Referer, and block. (A request interceptor cannot change it: Chromium overrides it.)
+        # Nothing on the map page reads it beyond deck.gl checking for Electron and Edge.
+        profile.setHttpUserAgent(USER_AGENT_APP)
         handler = AppSchemeHandler(profile)
         profile.installUrlSchemeHandler(SCHEME, handler)
         _shared = (profile, handler)
@@ -224,6 +231,7 @@ class MapView(QWebEngineView):
             f"Map renderer in use: {RENDERER_NAMES.get(self.renderer, 'none yet')}",
             f"Reason: {self.reason or 'as chosen'}",
             f"Chosen in View > Map Renderer: {settings.renderer}",
+            f"Basemap: {basemap.BasemapSettings.load().source}",
             f"{rendering.ENV}: {os.environ.get(rendering.ENV, '(not set)')}",
             f"GPU map failed earlier: {settings.gpu_failed or 'no'}",
             f"Last failure this run: {self.last_failure or 'none'}",

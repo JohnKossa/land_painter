@@ -2,6 +2,8 @@
 <html>
 <head>
   <meta charset="utf-8">
+  <!-- OpenStreetMap's tile policy: native apps must not send a Referer. -->
+  <meta name="referrer" content="no-referrer">
   <title>Land Painter Map</title>
   <style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #dfe3e6; }
@@ -13,13 +15,15 @@
     #attribution { position: absolute; right: 0; bottom: 0; color: #222; font: 11px sans-serif;
                    background: rgba(255,255,255,0.75); padding: 1px 5px; }
     #attribution a { color: #1565c0; text-decoration: none; }
+    #attribution:empty { display: none; }
   </style>
 </head>
 <body>
   <div id="map"></div>
   <canvas id="lasso"></canvas>
   <div id="status">Loading…</div>
-  <div id="attribution">© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors © <a href="https://carto.com/attributions" target="_blank">CARTO</a></div>
+  <!-- Filled in from the basemap's settings (meta.basemap.attribution); empty with no basemap. -->
+  <div id="attribution"></div>
   <script src="qwebchannel.js"></script>
   <!-- boot.js decides between the GPU map (map.js) and the tile map (map2d.js) and loads it. -->
   <script src="boot.js"></script>

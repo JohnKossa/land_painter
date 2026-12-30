@@ -45,11 +45,11 @@ def versioned(build: Callable[[], bytes], version: Callable[[], int]) -> Callabl
 
 
 class MapController:
-    def __init__(self, map_view: MapView, session: Session, basemap_urls: Callable[[], list[str]]):
+    def __init__(self, map_view: MapView, session: Session, basemap: Callable[[], dict | None]):
         self.map = map_view
         self.session = session
         self.layer = session.layer
-        self._basemap_urls = basemap_urls
+        self._basemap = basemap  # see map/basemap.py: BasemapSettings.page_config
         self._assignment_version = 0
         self._sales_version = 0
         self._focus_version = 0
@@ -82,7 +82,7 @@ class MapController:
             "n_parcels": self.layer.n_parcels,
             "bounds": self.layer.bounds,
             "palette": self.session.neighborhoods.palette(),
-            "basemap": self._basemap_urls(),
+            "basemap": self._basemap(),
             # What the map is showing beyond the data, for a page that replaces an earlier one.
             "selected": self._selected,
             "focus": self._focus_version if self._focus_parts else 0,  # 0 = nothing focused

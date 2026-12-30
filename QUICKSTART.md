@@ -83,21 +83,18 @@ uv run land-painter data/sample.parquet
 
 ## Optional — the background map
 
-Land Painter can show a street-map backdrop behind your parcels, but **this is optional**. Without
-it, everything still works — your parcels just draw on a plain background instead of over a map.
+Land Painter shows a street map from **OpenStreetMap** behind your parcels. It needs an internet
+connection but no key or account. Map pieces you have already looked at are saved on your
+computer, so revisiting an area is fast.
 
-The backdrop uses a service called **Carto**, which needs an access key. If you have one (ask
-whoever set up your team's account), tell Land Painter about it once:
+To change it, use **View > Basemap**:
 
-```powershell
-setx LAND_PAINTER_CARTO_KEY "your-key-goes-here"
-```
-
-Then **close and reopen the terminal** so the change takes effect, and start the app again. If you
-don't set a key, Land Painter simply skips the backdrop — no error, nothing else changes.
-
-> The background map is a temporary convenience; a built-in offline map is planned, after which no
-> key will be needed.
+- **OpenStreetMap** — the default.
+- **None** — parcels on a plain background. Everything else works the same.
+- **Custom Tile Source…** — any tile service with an address like
+  `https://example.com/tiles/{z}/{x}/{y}.png`, such as your county's aerial imagery or a paid
+  provider (put its key in the address if it needs one). You are responsible for following that
+  provider's terms of use.
 
 ---
 
@@ -129,8 +126,8 @@ Once Steps 1–3 are done, starting Land Painter is just:
   be found). If it still doesn't work, restart your PC and try again.
 - **Step 3 or 4 is slow the first time** — It's downloading Python and libraries. Later runs are
   fast.
-- **No street map behind the parcels** — That's the optional background map (see above). The app
-  is working fine; you just haven't set a Carto key.
+- **No street map behind the parcels** — Check your internet connection, and that **View >
+  Basemap** isn't set to None. The rest of the app works fine without it.
 - **On a virtual machine or remote desktop** — These usually have no graphics card for the map to
   use. Land Painter notices and switches to its *compatibility map* by itself (the status bar says
   so). It looks and works the same; zooming is a little less smooth. If the map is blank or wrong
