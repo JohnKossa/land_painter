@@ -29,11 +29,15 @@ def shown(qapp, tmp_path, width=None):  # noqa: F811
     return dialog
 
 
+def sections_of(dialog):
+    return [*dialog.body.settings, dialog.body.main]
+
+
 def test_beside_when_wide_and_above_when_narrow(qapp, tmp_path):  # noqa: F811
     dialog = shown(qapp, tmp_path)
-    *setup, of_levels = dialog._sections()
-    wide, beside = dialog.width(), dialog._scroll.width()
-    assert dialog._setup.sections == setup and dialog._beside.sections == [of_levels]
+    *setup, of_levels = sections_of(dialog)
+    wide, beside = dialog.width(), dialog.body.first_scroll.width()
+    assert dialog.body.first.sections == setup and dialog.body.second.sections == [of_levels]
     # Nothing is cut off: every column of both tables shows.
     assert dialog.table.horizontalScrollBar().maximum() == 0 and not dialog.table.holding
     assert dialog.k_table.horizontalHeader().length() <= dialog.k_table.viewport().width()
@@ -42,13 +46,13 @@ def test_beside_when_wide_and_above_when_narrow(qapp, tmp_path):  # noqa: F811
 
     dialog.resize(dialog.minimumWidth(), 760)
     settle(qapp)
-    assert dialog._setup.sections == [*setup, of_levels] and dialog._beside.isHidden()
-    assert dialog._setup.width() <= dialog._scroll.viewport().width()
+    assert dialog.body.first.sections == [*setup, of_levels] and dialog.body.second_scroll.isHidden()
+    assert dialog.body.first.width() <= dialog.body.first_scroll.viewport().width()
     assert dialog.width() < 800 and dialog.table.height() > 150
     for section in setup:
         section.set_collapsed(True)
     settle(qapp)
-    assert dialog._scroll.verticalScrollBar().maximum() == 0  # Levels has just what is left
+    assert dialog.body.first_scroll.verticalScrollBar().maximum() == 0  # Levels has just what is left
     assert dialog.result.isVisible() and dialog.apply_button.isVisible()
 
     # Widened with everything collapsed, and only then opened: still nothing cut off.
@@ -57,8 +61,9 @@ def test_beside_when_wide_and_above_when_narrow(qapp, tmp_path):  # noqa: F811
     for section in setup:
         section.set_collapsed(False)
     settle(qapp)
-    assert dialog._scroll.width() == beside and dialog.table.horizontalScrollBar().maximum() == 0
-    assert dialog._setup.sections == setup and dialog._setup.width() <= dialog._scroll.viewport().width()
+    assert dialog.body.first_scroll.width() == beside and dialog.table.horizontalScrollBar().maximum() == 0
+    assert dialog.body.first.sections == setup
+    assert dialog.body.first.width() <= dialog.body.first_scroll.viewport().width()
     assert dialog.k_table.horizontalHeader().length() <= dialog.k_table.viewport().width()
     dialog.close()
 
@@ -68,7 +73,7 @@ def test_what_the_title_bars_say(qapp, tmp_path):  # noqa: F811
     from land_painter.ui import propose_levels as ui
 
     dialog = shown(qapp, tmp_path)
-    said = {s.title.text(): s.title for s in dialog._sections()}
+    said = {s.title.text(): s.title for s in sections_of(dialog)}
     assert said["Settings"].summary.startswith("Own tables") and not said["Settings"].warns
     assert said["Lean on the anchor"].summary.startswith("Vacant: ")
     assert said["Roll fit"].summary.startswith("per Size, COD")
@@ -87,11 +92,11 @@ def test_what_the_title_bars_say(qapp, tmp_path):  # noqa: F811
 def test_roll_fit_starts_collapsed_and_is_remembered_open(qapp, tmp_path):  # noqa: F811
     session = make(tmp_path)
     dialog = opened(session)
-    assert [s.collapsed for s in dialog._sections()] == [False, False, True, False]
+    assert [s.collapsed for s in sections_of(dialog)] == [False, False, True, False]
     dialog.roll_section.title.click()
     dialog.settings_section.title.click()
     again = opened(session)
-    assert [s.collapsed for s in again._sections()] == [True, False, False, False]
+    assert [s.collapsed for s in sections_of(again)] == [True, False, False, False]
     again.roll_section.title.click()
     assert opened(session).roll_section.collapsed
 

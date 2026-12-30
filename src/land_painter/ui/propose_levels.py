@@ -30,19 +30,16 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
     QRadioButton,
-    QScrollArea,
     QSizePolicy,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
-    QWidget,
 )
 
 from .. import levels, size_fit
@@ -53,8 +50,9 @@ from ..session import Session
 from .colors import BAD, MUTED, span, themed
 from .frozen_table import FrozenTable
 from .metrics_panel import fmt, stat_color
-from .section import Section, SectionStack, fit_rows
+from .section import Section, fit_rows
 from .section_board import WheelGuard
+from .settings_beside import SettingsBeside, widen
 from .split_check import NumericItem
 from .tasks import run_with_progress
 
@@ -174,7 +172,6 @@ class ProposeLevelsDialog(QDialog):
         self._roll_cache: tuple | None = None
 
         self._fitted = self.width()  # the width last given to it here, not by the user
-        self._side_by_side: bool | None = None  # not laid out yet
         self._wheel = WheelGuard(self)
 
         self.scope = QComboBox()
@@ -332,18 +329,8 @@ class ProposeLevelsDialog(QDialog):
         buttons.addButton(self.apply_button, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.rejected.connect(self.reject)
 
-        # The settings scroll if they must, beside the levels; in a narrow window all of it is one column.
-        self._setup, self._beside = SectionStack(), SectionStack()
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setWidget(self._setup)
-        body = QWidget()
-        columns = QHBoxLayout(body)
-        columns.setContentsMargins(0, 0, 0, 0)
-        columns.addWidget(self._scroll)
-        columns.addWidget(self._beside, 1)
+        self.body = SettingsBeside([self.settings_section, self.lean_section, self.roll_section],
+                                   self.levels_section, self._rows, LEVELS_HEIGHT)
 
         says = QVBoxLayout()
         says.addWidget(self.result)
@@ -355,7 +342,7 @@ class ProposeLevelsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetNoConstraint)  # _arrange says how narrow it can get
         layout.addLayout(top)
-        layout.addWidget(body, 1)
+        layout.addWidget(self.body, 1)
         layout.addLayout(bottom)
 
         self._result_timer = QTimer(self)  # many rows change at once under the fill buttons: one recount
@@ -378,30 +365,13 @@ class ProposeLevelsDialog(QDialog):
         needed = max(table.minimumWidth(), choose, self.own_tables.sizeHint().width(),
                      self.lean_roll.sizeHint().width(), self.lean_region.sizeHint().width())
         margins = self.settings_section.body.layout().contentsMargins()
-        return needed + margins.left() + margins.right() + 2 + self._scroll.verticalScrollBar().sizeHint().width()
-
-    def _sections(self) -> list[Section]:
-        return [self.settings_section, self.lean_section, self.roll_section, self.levels_section]
+        return needed + margins.left() + margins.right() + 2 + self.body.bar
 
     def _arrange(self) -> None:
         """The settings beside the levels when both fit, and above them when not."""
-        setup = self._setup_width()
-        margins, needed = self.layout().contentsMargins(), self.levels_section.open_width()
-        bar = self._scroll.verticalScrollBar().sizeHint().width()
-        self.setMinimumSize(max(setup, needed + bar) + margins.left() + margins.right(), LEAST_HEIGHT)
-        beside = self.width() >= setup + max(LEVELS_LEAST * self.fontMetrics().averageCharWidth(), needed + 2 * bar)
-        if beside != self._side_by_side:
-            self._side_by_side = beside
-            *settings, of_levels = self._sections()
-            direction = QBoxLayout.Direction.TopToBottom if beside else QBoxLayout.Direction.LeftToRight
-            for row in self._rows:
-                row.setDirection(direction)
-            self._setup.set_sections(settings if beside else [*settings, of_levels], None if beside else of_levels)
-            self._beside.set_sections([of_levels] if beside else [], of_levels)
-            self._beside.setVisible(beside)
-            of_levels.body.setMinimumHeight(0 if beside else LEVELS_HEIGHT)
-        self._scroll.setMinimumWidth(setup)
-        self._scroll.setMaximumWidth(setup if beside else 16_777_215)
+        setup, margins = self._setup_width(), self.layout().contentsMargins()
+        self.setMinimumSize(self.body.least_width(setup) + margins.left() + margins.right(), LEAST_HEIGHT)
+        self.body.arrange(self.width(), setup, LEVELS_LEAST * self.fontMetrics().averageCharWidth())
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -415,16 +385,7 @@ class ProposeLevelsDialog(QDialog):
         table, margins = self.table, self.layout().contentsMargins()
         inside = (table.horizontalHeader().length() + 2 * table.frameWidth()
                   + table.verticalScrollBar().sizeHint().width())
-        body, outline = self.levels_section.body.layout().contentsMargins(), 2
-        needed = (self._setup_width() + self._scroll.parentWidget().layout().spacing() + outline + body.left()
-                  + body.right() + inside + margins.left() + margins.right())
-        screen, frame = self.screen().availableGeometry(), self.frameGeometry()
-        extra = frame.width() - self.width()
-        width = max(self.width(), min(needed, screen.width() - extra))
-        if width != self.width():
-            left = frame.x() - (width - self.width()) // 2  # about the same middle
-            self.resize(width, self.height())
-            self.move(max(screen.left(), min(left, screen.right() + 1 - width - extra)), frame.y())
+        widen(self, self.body.width_for(self._setup_width(), inside) + margins.left() + margins.right())
         self._fitted = self.width()
 
     # --- What to propose for -----------------------------------------------------------------------
