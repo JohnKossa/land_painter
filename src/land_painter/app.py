@@ -157,7 +157,8 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         self.banner.setToolTip("Highlighted when outside IAAO ranges: median 0.90–1.10, COD ≤ 25 (vacant land), "
                                "PRD 0.98–1.03, PRB −0.05–0.05")
         self.map = MapView()
-        self.map_controller = MapController(self.map, session, _basemap_config)
+        self.map_controller = MapController(self.map, session, _basemap_config,
+                                            fade=map_renderer.MapSettings.load().fade_others)
         # Sale points and shapes depend only on the shown set, so a flag-only change (which
         # bumps colors) does not rebuild them; colors are cheap and always rebuilt.
         self.map_controller.provide_sales(
@@ -436,6 +437,14 @@ class MainWindow(SessionFilesMixin, QMainWindow):
             menu.setEnabled(False)
             menu.setTitle(f"Map Renderer (set to {forced} by {map_renderer.ENV})")
         self._build_basemap_menu(view)
+        act = self.act_fade_others = QAction("&Fade Other Neighborhoods", self)
+        act.setCheckable(True)
+        act.setChecked(map_renderer.MapSettings.load().fade_others)
+        tip = "While a neighborhood is selected, draw the others mostly grey, so it and any piece of it apart stand out"
+        act.setToolTip(tip)
+        act.setStatusTip(tip)
+        act.toggled.connect(self._set_fade_others)
+        view.addAction(act)
         act = QAction("Copy Map &Diagnostics", self)
         act.setStatusTip("Copy how the map is being drawn on this computer, to send to support")
         act.triggered.connect(self._copy_map_diagnostics)
@@ -502,8 +511,16 @@ class MainWindow(SessionFilesMixin, QMainWindow):
 
     def _set_map_renderer(self, choice: str) -> None:
         # Choosing is also how to try the GPU again after Automatic gave up on it.
-        map_renderer.MapSettings(choice).save()
+        settings = map_renderer.MapSettings.load()
+        settings.renderer, settings.gpu_failed = choice, ""
+        settings.save()
         self.map.start()  # the page picks its state back up from the map controller
+
+    def _set_fade_others(self, on: bool) -> None:
+        settings = map_renderer.MapSettings.load()
+        settings.fade_others = on
+        settings.save()
+        self.map_controller.set_fade(on)
 
     def _map_renderer_changed(self, name: str, reason: str) -> None:
         if name == map_renderer.TILES and reason:

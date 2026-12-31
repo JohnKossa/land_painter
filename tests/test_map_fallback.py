@@ -350,3 +350,76 @@ def test_tile_map_draws_in_the_real_page(qapp, session):
     assert spin(qapp, lambda: bool(result))
     assert result[0] > 1
     w.close()
+
+
+# --- Fading the neighborhoods not selected ------------------------------------------------
+
+
+def test_fading_is_remembered_and_kept_when_the_renderer_changes(tmp_path):
+    path = tmp_path / "map.json"
+    assert rendering.MapSettings.load(path).fade_others  # on unless turned off
+    rendering.MapSettings(rendering.TILES, fade_others=False).save(path)
+    assert not rendering.MapSettings.load(path).fade_others
+    path.write_text('{"renderer": "tiles", "fade_others": "no"}')
+    assert rendering.MapSettings.load(path).fade_others
+
+
+def run_js(qapp, page, script):
+    result = []
+    page.runJavaScript(script, result.append)
+    assert spin(qapp, lambda: bool(result)), script
+    return result[0]
+
+
+def test_other_neighborhoods_fade_in_the_real_page(qapp, session):
+    """The selected neighborhood and those under it keep their colors; the rest go mostly grey,
+    in both renderers (they share LP.neighborhoodColors). The View menu turns it off and on."""
+    from land_painter.app import MainWindow
+
+    w = MainWindow(session)
+    w._discard_on_close = True
+    w.resize(900, 600)
+    w.show()
+    timings = []
+    w.timing.connect(lambda name, ms: timings.append(name))
+    w.map.start(rendering.TILES)
+    assert spin(qapp, lambda: "first_render" in timings, seconds=60)
+    page = w.map.page()
+
+    # Everything (0) > A (1) > A1 (2), and Everything > B (3): A selected.
+    palette = json.dumps([{"parent": None, "color": [200, 200, 200]}, {"parent": 0, "color": [255, 0, 0]},
+                          {"parent": 1, "color": [0, 0, 255]}, {"parent": 0, "color": [0, 160, 0]}])
+
+    def colors(selected, fade):  # as JSON: an array does not come back from the page as a list
+        flat = json.loads(run_js(qapp, page, "JSON.stringify(Array.from("
+                                             f"LP.neighborhoodColors({palette}, {selected}, {str(fade).lower()})))"))
+        return [tuple(flat[i:i + 4]) for i in range(0, len(flat), 4)]
+
+    faded = colors(1, True)
+    assert faded[1] == (255, 0, 0, 165) and faded[2] == (0, 0, 255, 165)  # A and what is under it
+    r, g, b, a = faded[3]
+    # B: mostly grey (its color less than half as strong as it was), a hint of green, and as visible.
+    assert a == 75 and max(r, g, b) - min(r, g, b) < 160 / 2 and g > r
+    assert colors(1, False) == [(200, 200, 200, 75), (255, 0, 0, 165), (0, 0, 255, 75), (0, 160, 0, 75)]
+    assert colors(0, True) == [(200, 200, 200, 165), (255, 0, 0, 75), (0, 0, 255, 75), (0, 160, 0, 75)]
+
+    # In the page: the menu switch reaches the map at once, and is remembered.
+    # Two neighborhoods side by side, so that one is left to fade when the other is selected.
+    x0, _, x1, _ = session.layer.bounds
+    middle = (x0 + x1) / 2
+    child = w.lasso([[-180, -85], [middle, -85], [middle, 85], [-180, 85]])
+    w._select(0)
+    assert w.lasso([[middle, -85], [180, -85], [180, 85], [middle, 85]]) is not None
+    w._select(child)
+    lut = "JSON.stringify(Array.from(LP.state.luts.plain))"
+    assert spin(qapp, lambda: run_js(qapp, page, "LP.state.selected") == child)
+    with_fade = run_js(qapp, page, lut)
+    assert w.act_fade_others.isChecked()
+    w.act_fade_others.setChecked(False)
+    assert spin(qapp, lambda: run_js(qapp, page, "LP.state.fade") is False)
+    assert run_js(qapp, page, lut) != with_fade
+    assert not rendering.MapSettings.load().fade_others
+    assert json.loads(w.map.scheme_handler._data["meta"]())["fade"] is False  # for a restarted page too
+    w.act_fade_others.setChecked(True)
+    assert spin(qapp, lambda: run_js(qapp, page, lut) == with_fade)
+    w.close()

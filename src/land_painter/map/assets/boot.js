@@ -32,6 +32,39 @@ const LP = (() => {
       if (!response.ok) throw new Error(`fetch ${name}: ${response.status}`);
       return new Type(await response.arrayBuffer());
     },
+    // Parcels are drawn translucent so the basemap shows through: the selected neighborhood
+    // less so. With ``fade`` (View > Fade Other Neighborhoods), every neighborhood outside the
+    // selection (the selected one and those under it) goes mostly grey, no fainter than before
+    // (there is no unselecting, so they must stay easy to see), keeping a hint of its own color
+    // so that its edges with its neighbors still show. Selecting the top of the tree
+    // ("Everything", index 0) fades nothing.
+    ALPHA_SELECTED: 165,
+    ALPHA_OTHER: 75,
+    FADE_GREY: 0.7,  // how far toward grey the faded colors go (0 to 1)
+    // RGBA bytes per neighborhood (4 each) for palette [{parent, color}].
+    neighborhoodColors(palette, selected, fade) {
+      const n = palette.length;
+      const out = new Uint8ClampedArray(n * 4);  // rounds what is put in it
+      const fading = fade && selected > 0 && selected < n;
+      palette.forEach((nbhd, i) => {
+        let [r, g, b] = nbhd.color;
+        let a = i === selected ? lp.ALPHA_SELECTED : lp.ALPHA_OTHER;
+        if (fading) {
+          let at = i;
+          for (let steps = 0; at != null && at !== selected && steps < n; steps++) at = palette[at].parent;
+          if (at === selected) {
+            a = lp.ALPHA_SELECTED;  // under the selected one: part of what is selected
+          } else {
+            const grey = 0.299 * r + 0.587 * g + 0.114 * b;
+            r += (grey - r) * lp.FADE_GREY;
+            g += (grey - g) * lp.FADE_GREY;
+            b += (grey - b) * lp.FADE_GREY;
+          }
+        }
+        out.set([r, g, b, a], i * 4);
+      });
+      return out;
+    },
     // Sale markers, by the shape byte Python sends per sale (sales.py: SHAPE_*): a circle
     // for vacant, a square for improved, a triangle for an unknown sale type. Sized to look
     // about equally heavy. SALE_MARKER is the width, in CSS pixels, of the box any of them

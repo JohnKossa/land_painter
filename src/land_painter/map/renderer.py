@@ -42,6 +42,9 @@ class MapSettings:
     # never tried). While set, Automatic goes straight to tiles and skips the wait to find out
     # again; choosing a renderer in the menu clears it.
     gpu_failed: str = ""
+    # While a neighborhood is selected, the others are drawn mostly grey (View > Fade Other
+    # Neighborhoods), so that what is being edited, and any piece of it lying apart, stands out.
+    fade_others: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> MapSettings:
@@ -51,15 +54,16 @@ class MapSettings:
             data = {}
         if not isinstance(data, dict):
             data = {}
-        renderer, failed = data.get("renderer"), data.get("gpu_failed")
-        return cls(renderer if renderer in CHOICES else AUTO, failed if isinstance(failed, str) else "")
+        renderer, failed, fade = data.get("renderer"), data.get("gpu_failed"), data.get("fade_others")
+        return cls(renderer if renderer in CHOICES else AUTO, failed if isinstance(failed, str) else "",
+                   fade if isinstance(fade, bool) else True)
 
     def save(self, path: Path | None = None) -> None:
         path = path or settings_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"renderer": self.renderer, "gpu_failed": self.gpu_failed}),
-                            encoding="utf-8")
+            path.write_text(json.dumps({"renderer": self.renderer, "gpu_failed": self.gpu_failed,
+                                        "fade_others": self.fade_others}), encoding="utf-8")
         except OSError:
             pass  # a choice that cannot be saved still holds for this run
 

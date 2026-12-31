@@ -18,9 +18,8 @@ const MAX_LEVEL = 20;          // deepest parcel tile Python draws; stretched be
 const STAND_IN_LEVELS = 6;     // how far up to look for a loaded tile to stretch meanwhile
 const MAX_ZOOM = 22;
 const OUTLINE_MIN_ZOOM = 15;
-// Same looks as map.js: parcels translucent over the basemap, the selection stronger.
-const ALPHA_SELECTED = 165;
-const ALPHA_OTHER = 75;
+// Same looks as map.js: parcels translucent over the basemap, the selection stronger and the
+// rest faded (LP.neighborhoodColors); a focus from the Compare pane stronger still.
 const ALPHA_FOCUS = 230;
 const ALPHA_UNFOCUSED = 18;
 const FIT_MAX_ZOOM = 18;
@@ -61,6 +60,7 @@ const state = {
   focus: null,                        // Uint8Array per part (1 = focused), or null
   palette: [],
   selected: 0,
+  fade: true,                         // the neighborhoods not selected drawn mostly grey
   colorVersion: 0,
   luts: null,
   sales: null,                        // {n, x, y, style, styles, shape, stamps, stampDpr}
@@ -167,9 +167,10 @@ function requestTile(level, x, y) {
 function buildLuts() {
   const n = state.palette.length;
   const luts = {plain: new Uint32Array(n), focused: new Uint32Array(n), unfocused: new Uint32Array(n)};
+  const plain = LP.neighborhoodColors(state.palette, state.selected, state.fade);
   state.palette.forEach((nbhd, i) => {
     const [r, g, b] = nbhd.color;
-    luts.plain[i] = rgba32(r, g, b, i === state.selected ? ALPHA_SELECTED : ALPHA_OTHER);
+    luts.plain[i] = rgba32(plain[i * 4], plain[i * 4 + 1], plain[i * 4 + 2], plain[i * 4 + 3]);
     luts.focused[i] = rgba32(r, g, b, ALPHA_FOCUS);
     luts.unfocused[i] = rgba32(r, g, b, ALPHA_UNFOCUSED);
   });
@@ -635,6 +636,11 @@ function onSelectionChanged(index) {
   recolor();
 }
 
+function onFadeChanged(on) {
+  state.fade = on;
+  if (state.ready) recolor();
+}
+
 async function onFocusChanged(version) {
   if (!state.ready) return;
   const mask = await fetchArray(`focus?v=${version}`, Uint8Array);
@@ -694,6 +700,7 @@ window.startMap = async function () {
   const bridge = state.bridge = LP.bridge;
   bridge.assignmentChanged.connect(onAssignmentChanged);
   bridge.selectionChanged.connect(onSelectionChanged);
+  bridge.fadeChanged.connect(onFadeChanged);
   bridge.salesChanged.connect(onSalesChanged);
   bridge.highlightRings.connect(onHighlightChanged);
   bridge.flyTo.connect(onFlyTo);
@@ -714,6 +721,7 @@ window.startMap = async function () {
   state.basemapDesaturate = basemap ? basemap.desaturate || 0 : 0;
   state.palette = meta.palette;
   state.selected = state.selected || meta.selected || 0;
+  state.fade = meta.fade !== false;
   state.nParts = partNbhd.length;
   state.partNbhd = partNbhd;
   state.focus = focus && focus.length ? focus : null;

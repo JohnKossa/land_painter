@@ -9,9 +9,7 @@ const {Deck, MapView, SolidPolygonLayer, PathLayer, IconLayer, TileLayer, Bitmap
        WebMercatorViewport, FlyToInterpolator} = deck;
 
 const OUTLINE_MIN_ZOOM = 15;
-// Parcels are drawn translucent so the basemap shows through for orientation.
-const ALPHA_SELECTED = 165;
-const ALPHA_OTHER = 75;
+// How translucent the parcels are, and the fading of neighborhoods not selected: LP.neighborhoodColors.
 // Focus (parcels linked from a Compare bar): focused parcels stand out, the rest fade.
 const ALPHA_FOCUS = 230;
 const ALPHA_UNFOCUSED = 18;
@@ -38,6 +36,7 @@ const state = {
   focus: null,        // Uint8Array per part (1 = focused), or null when nothing is focused
   palette: [],        // [{name, parent, color}]
   selected: 0,
+  fade: true,         // the neighborhoods not selected drawn mostly grey
   colorVersion: 0,
   zoom: 0,
   pendingTimer: null, // {name, t0}: reported after the next render
@@ -47,11 +46,7 @@ const {DATA_URL, fetchArray, setStatus} = LP;
 
 function buildColors() {
   const {starts, partNbhd, palette, selected, focus} = state;
-  const lut = new Uint8Array(palette.length * 4);
-  palette.forEach((n, i) => {
-    lut.set(n.color, i * 4);
-    lut[i * 4 + 3] = i === selected ? ALPHA_SELECTED : ALPHA_OTHER;
-  });
+  const lut = LP.neighborhoodColors(palette, selected, state.fade);
   const nParts = partNbhd.length;
   const colors = new Uint8Array(starts[nParts] * 4);
   for (let p = 0; p < nParts; p++) {
@@ -274,6 +269,11 @@ function onSelectionChanged(index) {
   recolor();
 }
 
+function onFadeChanged(on) {
+  state.fade = on;
+  if (state.deck) recolor();
+}
+
 // --- Startup -----------------------------------------------------------------
 
 async function loadData() {
@@ -298,6 +298,7 @@ async function loadData() {
   state.partNbhd = partNbhd;
   state.palette = meta.palette;
   state.selected = state.selected || meta.selected || 0;  // a selection made while loading wins
+  state.fade = meta.fade !== false;
   state.focus = focus && focus.length ? focus : null;
   state.highlight = (meta.highlight || []).map(([s, e]) => ({path: positions.subarray(s * 2, e * 2)}));
   // Triangles come precomputed (holes included), so deck.gl skips tessellation.
@@ -362,6 +363,7 @@ window.startMap = async function () {
   state.bridge = LP.bridge;
   state.bridge.assignmentChanged.connect(onAssignmentChanged);
   state.bridge.selectionChanged.connect(onSelectionChanged);
+  state.bridge.fadeChanged.connect(onFadeChanged);
   state.bridge.salesChanged.connect((v) => { if (state.deck) onSalesChanged(v); });
   state.bridge.highlightRings.connect(onHighlightRings);
   state.bridge.flyTo.connect(onFlyTo);

@@ -45,11 +45,13 @@ def versioned(build: Callable[[], bytes], version: Callable[[], int]) -> Callabl
 
 
 class MapController:
-    def __init__(self, map_view: MapView, session: Session, basemap: Callable[[], dict | None]):
+    def __init__(self, map_view: MapView, session: Session, basemap: Callable[[], dict | None],
+                 fade: bool = True):
         self.map = map_view
         self.session = session
         self.layer = session.layer
         self._basemap = basemap  # see map/basemap.py: BasemapSettings.page_config
+        self._fade = fade  # the other neighborhoods drawn mostly grey while one is selected
         self._assignment_version = 0
         self._sales_version = 0
         self._focus_version = 0
@@ -88,6 +90,7 @@ class MapController:
             "basemap": self._basemap(),
             # What the map is showing beyond the data, for a page that replaces an earlier one.
             "selected": self._selected,
+            "fade": self._fade,
             "focus": self._focus_version if self._focus_parts else 0,  # 0 = nothing focused
             "highlight": json.loads(self._highlight),
         }).encode()
@@ -117,6 +120,11 @@ class MapController:
     def select(self, neighborhood: int) -> None:
         self._selected = neighborhood
         self.map.bridge.selectionChanged.emit(neighborhood)
+
+    def set_fade(self, on: bool) -> None:
+        """Draw the neighborhoods other than the selected one (and those under it) mostly grey, or not."""
+        self._fade = on
+        self.map.bridge.fadeChanged.emit(on)
 
     def highlight_rings(self, rings_json: str) -> None:
         self._highlight = rings_json

@@ -80,6 +80,7 @@ class MapBridge(QObject):
     # Python -> JS
     assignmentChanged = Signal(int, str)  # version, neighborhood palette JSON
     selectionChanged = Signal(int)  # selected neighborhood index
+    fadeChanged = Signal(bool)  # whether the neighborhoods not selected are drawn mostly grey
     salesChanged = Signal(int)  # version; the map re-fetches sale points and colors
     highlightRings = Signal(str)  # JSON list of [start, end) vertex ranges to outline; "[]" clears
     flyTo = Signal(float, float, float)  # longitude, latitude, zoom
