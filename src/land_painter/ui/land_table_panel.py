@@ -16,7 +16,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QCompleter,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -79,6 +78,7 @@ from .histogram_slider import HistogramSlider
 from .metrics_panel import ratio_html, roll_change_html
 from .number_box import NumberBox
 from .rate_curve import TAIL, RateCurve
+from .search_combo import SearchCombo
 from .section import Section, fit_rows
 from .section_board import WheelGuard
 
@@ -113,24 +113,15 @@ def summarize(values: np.ndarray) -> str:
 # --- Neighborhood picker ------------------------------------------------------------------
 
 
-class NeighborhoodPicker(QComboBox):
+class NeighborhoodPicker(SearchCombo):
     """All neighborhoods, indented by depth; type to search."""
 
     chosen = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setEditable(True)
-        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setMaxVisibleItems(25)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(18)  # a long name must not widen the window
-        completer = QCompleter(self.model(), self)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        completer.activated[str].connect(self._completed)
-        self.setCompleter(completer)
         self.activated.connect(lambda i: self.chosen.emit(self.itemData(i)))
         self._signature = None
 
@@ -163,14 +154,8 @@ class NeighborhoodPicker(QComboBox):
     def set_current(self, index: int) -> None:
         self.blockSignals(True)
         self.setCurrentIndex(self.findData(index))
-        self.setEditText(self.currentText().strip())  # the indent is for the list
+        self._show_current()  # without the indent, which is for the list
         self.blockSignals(False)
-
-    def _completed(self, text: str) -> None:
-        i = self.findText(text, Qt.MatchFlag.MatchExactly)
-        if i >= 0:
-            self.setCurrentIndex(i)
-            self.chosen.emit(self.itemData(i))
 
 
 # --- Condition picker --------------------------------------------------------------------------
@@ -199,7 +184,7 @@ class ConditionPicker(QWidget):
         # combined count instead, so this picker hides its own.
         self._show_match_count = show_match_count
 
-        self.field = QComboBox()
+        self.field = SearchCombo()
         for key, label, kind in self.fields:
             category = session.dataset.field_category(key)
             self.field.addItem(f"{label}  ({category})" if category in (BUILDING, OTHER) else label, (key, kind))
@@ -611,7 +596,7 @@ class AdjustmentDialog(QDialog):
         # Per-unit additions: which numeric field to count, and an optional threshold.
         self._numeric = dict(session.dataset.numeric_fields())
         self.per_label = QLabel("per")
-        self.per = QComboBox()
+        self.per = SearchCombo()
         for key, label in self._numeric.items():
             self.per.addItem(label, key)
         self.add_per.setEnabled(bool(self._numeric))

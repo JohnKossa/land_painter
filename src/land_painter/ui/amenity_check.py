@@ -36,6 +36,7 @@ from ..format import money, percent
 from ..land_table import LOT, Adjustment, LandTable, excess_quantity
 from ..session import Session
 from .colors import BAD, GOOD, MUTED, span, themed
+from .search_combo import SearchCombo
 from .section import Section, fit_rows
 from .section_board import WheelGuard
 from .settings_beside import SettingsBeside, widen
@@ -155,7 +156,7 @@ class AmenityCheckDialog(QDialog):
         self.controls_section = Section("Controls", "market.controls", controls)
 
         # Per-unit view: defaults to what a per-unit adjustment counts, else the table's unit.
-        self.per = QComboBox()
+        self.per = SearchCombo()
         self.per.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.per.setMinimumContentsLength(18)
         self.per.addItem("(none)", None)

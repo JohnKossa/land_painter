@@ -56,6 +56,7 @@ from ..compare import (
 )
 from ..session import Session
 from .colors import MUTED, themed
+from .search_combo import SearchCombo
 from .section import Section, fit_rows
 from .section_board import SectionBoard, WheelGuard
 
@@ -439,7 +440,7 @@ class ComparePane(QWidget):
         self.hoods_section = Section("Neighborhoods", "compare.neighborhoods", content)
 
         # Attribute and population
-        self.attribute = QComboBox()
+        self.attribute = SearchCombo()
         self.attribute.setMaxVisibleItems(30)
         self.attribute.setToolTip("The attribute to compare")
         self.attribute.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)

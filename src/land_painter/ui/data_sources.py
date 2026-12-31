@@ -47,6 +47,7 @@ from ..data.sources import FILE_FILTER, NUMERIC, TEXT, SourceInfo, inspect
 from ..session import Session
 from . import recent
 from .colors import themed
+from .search_combo import SearchCombo
 from .upload import (
     CATEGORY_TIP,
     CHARACTERISTIC_COLUMNS,
@@ -99,7 +100,7 @@ class AddSourceDialog(QDialog):
         self.match: KeyMatch | None = None
 
         key_options = [c for c, kind in info.columns.items() if kind in (TEXT, *NUMERIC)]
-        self.key = QComboBox()
+        self.key = SearchCombo()
         self.key.addItems(key_options)
         guess = self._base.parcel_key if self._base.parcel_key in key_options else suggest("key", info.columns)
         if guess:
@@ -146,7 +147,7 @@ class AddSourceDialog(QDialog):
         layout.addWidget(units_box)
         layout.addWidget(self.buttons)
 
-        self.key.currentTextChanged.connect(self._key_changed)
+        self.key.currentIndexChanged.connect(self._key_changed)  # a choice, not each letter typed
         self._key_changed()
 
     # --- Key and characteristics --------------------------------------------------------------
@@ -195,7 +196,7 @@ class AddSourceDialog(QDialog):
         return self.unit_list.fields()
 
     def _add_unit_row(self, name: str, column: str | None = None) -> None:
-        combo = QComboBox()
+        combo = SearchCombo()
         self._fill_unit_combo(name, combo)
         if column is not None and combo.findData(column) >= 0:
             combo.setCurrentIndex(combo.findData(column))

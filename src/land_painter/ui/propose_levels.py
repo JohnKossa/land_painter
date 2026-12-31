@@ -50,6 +50,7 @@ from ..session import Session
 from .colors import BAD, MUTED, span, themed
 from .frozen_table import FrozenTable
 from .metrics_panel import fmt, stat_color
+from .search_combo import SearchCombo
 from .section import Section, fit_rows
 from .section_board import WheelGuard
 from .settings_beside import SettingsBeside, widen
@@ -187,7 +188,7 @@ class ProposeLevelsDialog(QDialog):
         self.own_tables = QRadioButton("Each neighborhood's own table")
         self.one_table = QRadioButton("This table for all:")
         self.own_tables.setChecked(True)
-        self.table_source = QComboBox()
+        self.table_source = SearchCombo()  # every table under the scope: can be many
         self.table_source.setEnabled(False)
         self.table_source.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.table_source.setMinimumContentsLength(12)

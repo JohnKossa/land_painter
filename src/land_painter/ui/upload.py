@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import polars as pl
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -93,6 +93,7 @@ from ..data.sources import BOOLEAN, DATE, FILE_FILTER, NUMERIC, TEXT, SourceInfo
 from ..format import number
 from . import recent
 from .colors import AMBER, GREEN, MUTED, RED, themed
+from .search_combo import SearchCombo
 from .section_board import WheelGuard
 from .section_checks import SectionChecks
 from .tasks import run_with_progress
@@ -163,32 +164,53 @@ def show_characteristics(table: QTableWidget, profiles: list[ColumnProfile], kin
 # --- Small widgets ---------------------------------------------------------------------
 
 
+class _Outline(QWidget):
+    """An amber frame laid over a box, above anything inside it (such as the text of one that can
+    be typed in), letting clicks through."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        parent.installEventFilter(self)
+        self.setGeometry(parent.rect())
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt's name
+        if event.type() == QEvent.Type.Resize:
+            self.setGeometry(watched.rect())
+            self.raise_()
+        return False
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt's name
+        painter = QPainter(self)
+        painter.setPen(QPen(QColor(themed(AMBER)), 2))
+        painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+
+
 class ChoiceCombo(QComboBox):
     """A choice that can be outlined as still to be made. The outline is drawn over the box: a
     style sheet would cost it the look of the system's own."""
 
     needed = False
+    _outline: _Outline | None = None
 
     def set_needed(self, needed: bool) -> None:
         if needed != self.needed:
             self.needed = needed
-            self.update()
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if self.needed:
-            painter = QPainter(self)
-            painter.setPen(QPen(QColor(themed(AMBER)), 2))
-            painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            if needed and self._outline is None:
+                self._outline = _Outline(self)
+            if self._outline is not None:
+                self._outline.raise_()
+                self._outline.setVisible(needed)
 
 
-class ColumnCombo(ChoiceCombo):
-    """Choose one column; item data is a ColumnRef (or None). One that is ``required`` starts
-    with none chosen, never just the first, which would look like a choice somebody made."""
+class ColumnCombo(ChoiceCombo, SearchCombo):
+    """Choose one column, by picking or by typing part of its name; item data is a ColumnRef (or
+    None). One that is ``required`` starts with none chosen, never just the first, which would
+    look like a choice somebody made."""
 
     def __init__(self, options: list[tuple[ColumnRef, str]], allow_none: bool = False, required: bool = False,
                  parent=None):
-        super().__init__(parent)
+        super().__init__(parent, blank_none=required)
         self.setMinimumWidth(260)
         if required or allow_none:
             self.addItem(CHOOSE_LABEL if required else NONE_LABEL, None)
