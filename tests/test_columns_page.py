@@ -161,9 +161,21 @@ def test_changed_files_clear_the_checks_and_keep_the_choices(qapp, wizard):
 
 
 def test_the_bar_names_what_is_further_down(qapp, wizard):
-    _, page = wizard()
+    w, page = wizard()
     checks, bar = page.checks, page.checks.scroll.verticalScrollBar()
-    assert bar.maximum() > 0 and checks.more.isVisible() and "Existing neighborhoods" in checks.more.text()
+    assert bar.maximum() > 0 and checks.more.isVisible()
+    # Wide enough for the names, measured in the font at hand (the offscreen one is about twice
+    # as wide as Segoe UI, so a fixed width would test the machine rather than the bar).
+    names = "4 more sections below: Improvement costs, Current roll values, Units of measure, Existing neighborhoods"
+    w.resize(w.width() - checks.width() + checks.more.fontMetrics().horizontalAdvance(f"▼  {names}") + 60,
+             w.height())
+    settle(qapp)
+    assert "Existing neighborhoods" in checks.more.text()
+    w.resize(500, w.height())  # too narrow to name them: just how many
+    settle(qapp)
+    assert checks.more.isVisible() and checks.more.text().endswith("sections below")
+    w.resize(1000, w.height())
+    settle(qapp)
     for _ in range(8):
         if checks.more.isVisible():
             before = bar.value()
