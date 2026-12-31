@@ -48,7 +48,12 @@ def test_beside_when_wide_and_above_when_narrow(qapp, tmp_path):  # noqa: F811
     settle(qapp)
     assert dialog.body.first.sections == [*setup, of_levels] and dialog.body.second_scroll.isHidden()
     assert dialog.body.first.width() <= dialog.body.first_scroll.viewport().width()
-    assert dialog.width() < 800 and dialog.table.height() > 150
+    # As narrow as its widest row allows, in whatever font this is: a fixed number of pixels
+    # would test the machine (the offscreen font is about twice as wide as Segoe UI).
+    rows = max(s.open_width() for s in sections_of(dialog)) + dialog.body.bar
+    margins = dialog.layout().contentsMargins()
+    assert dialog.width() <= max(rows, dialog._setup_width()) + margins.left() + margins.right() < wide
+    assert dialog.table.height() > 150
     for section in setup:
         section.set_collapsed(True)
     settle(qapp)
@@ -197,13 +202,19 @@ def test_opens_wide_enough_for_every_column_or_as_wide_as_the_screen(qapp, tmp_p
     settle(qapp)
     frame = dialog.frameGeometry()
     assert frame.left() >= 0 and frame.right() < screen
-    if screen == 2560:
-        assert dialog.table.horizontalScrollBar().maximum() == 0 and dialog.width() < 2000
+    # Just wide enough for every column, if the screen has room: no wider. The width is reckoned
+    # in the font at hand rather than fixed, as the offscreen one is about twice as wide as Segoe UI.
+    table, margins = dialog.table, dialog.layout().contentsMargins()
+    inside = table.horizontalHeader().length() + 2 * table.frameWidth() + table.verticalScrollBar().sizeHint().width()
+    needed = dialog.body.width_for(dialog._setup_width(), inside) + margins.left() + margins.right()
+    if needed + frame.width() - dialog.width() <= screen:
+        assert table.horizontalScrollBar().maximum() == 0 and dialog.width() == max(needed, dialog.minimumWidth())
     else:
-        assert frame.width() == screen or dialog.table.horizontalScrollBar().maximum() == 0
+        assert frame.width() == screen
 
-    dialog.resize(1100, 700)  # the user's own width is kept
+    own = dialog.minimumWidth() + 40  # the user's own width is kept
+    dialog.resize(own, 700)
     dialog.open_on(0)
     settle(qapp)
-    assert dialog.width() == 1100
+    assert dialog.width() == own
     dialog.close()
