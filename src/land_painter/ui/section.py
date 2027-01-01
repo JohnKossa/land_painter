@@ -21,7 +21,6 @@ from PySide6.QtGui import QColor, QPainter, QPalette, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
-    QLabel,
     QLayout,
     QSizePolicy,
     QTableWidget,
@@ -89,20 +88,20 @@ def save_expanded(key: str, expanded: bool) -> None:
     _save_key("expanded", key, expanded)
 
 
-def load_layout(board: str) -> tuple[list[str], list[str]] | None:
-    """A board's saved arrangement: the section keys in order, and those in the right column."""
+def load_layout(board: str) -> list[str] | None:
+    """A board's saved arrangement: the section keys in order."""
     layouts = _read().get("layouts")
     layout = layouts.get(board) if isinstance(layouts, dict) else None
-    return (_strings(layout.get("order")), _strings(layout.get("right"))) if isinstance(layout, dict) else None
+    return _strings(layout.get("order")) if isinstance(layout, dict) else None
 
 
-def save_layout(board: str, layout: tuple[list[str], list[str]] | None) -> None:
-    """Remember a board's arrangement; None forgets it, for the default one."""
+def save_layout(board: str, order: list[str] | None) -> None:
+    """Remember the order of a board's sections; None forgets it, for the default one."""
     data = _read()
     layouts = data.get("layouts")
     layouts = {k: v for k, v in layouts.items() if k != board} if isinstance(layouts, dict) else {}
-    if layout is not None:
-        layouts[board] = {"order": layout[0], "right": layout[1]}
+    if order is not None:
+        layouts[board] = {"order": order}
     _write({**data, "layouts": layouts})
 
 
@@ -350,21 +349,14 @@ class Section(QWidget):
 
 
 class SectionStack(QWidget):
-    """Sections one under another without gaps, sharing their edges. ``when_empty`` is said in
-    place of the sections when there are none to see."""
+    """Sections one under another without gaps, sharing their edges."""
 
-    def __init__(self, when_empty: str = "", parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.sections: list[Section] = []
-        self._hint = QLabel(when_empty)
-        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._hint.setWordWrap(True)
-        self._hint.setEnabled(False)
-        self._hint.setContentsMargins(*MARGINS)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 1, 0, 0)  # room for the top edge
         self._layout.setSpacing(0)
-        self._layout.addWidget(self._hint)
         self._layout.addStretch(1)  # spare height goes below the sections
 
     def set_sections(self, sections: list[Section], fills: Section | None = None) -> None:
@@ -378,10 +370,6 @@ class SectionStack(QWidget):
                 section.setVisible(not hidden)  # at once: a widget given a new parent is hidden until told
         for section in self.sections:  # against the 1 of the space below, which a collapsed section leaves it all to
             self._layout.setStretchFactor(section, 1000 if section is fills else 0)
-        self.show_hint()
-
-    def show_hint(self) -> None:
-        self._hint.setVisible(not self.shown())
 
     def shown(self) -> list[Section]:
         """The sections not hidden, top to bottom."""

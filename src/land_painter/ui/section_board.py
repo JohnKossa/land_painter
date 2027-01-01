@@ -1,17 +1,17 @@
-"""A board: a panel's sections in one column or two, in the order the user likes.
+"""A board: a panel's sections in the order the user likes, in as few columns as they fit in.
 
-How many columns there are follows the board's width and nothing else, so that collapsing or
-moving a section never changes the panel's size or the number of columns; the user widens or
-narrows the panel for that. Sections are dragged by their title bars, or moved from the title
-bar's context menu. The arrangement is one order plus which sections go in the right column
-when there are two, so it carries over between a narrow panel and a wide one.
+The sections fill the first column from the top, and the last ones go on in a second only when
+they don't all fit in the height there is and the board is wide enough for two. So what is
+collapsed or moved can change which column a section is in, but never the panel's size. Sections
+are dragged by their title bars, or moved from the title bar's context menu; the order is all
+there is to remember.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QMenu, QScrollArea, QSplitter, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QScrollArea, QSplitter, QWidget
 
 from .section import Section, SectionStack, load_layout, save_collapsed, save_layout
 
@@ -43,25 +43,25 @@ class WheelGuard(QObject):
 
 
 class SectionBoard(QWidget):
-    """``sections`` in their default order; those in ``right`` go in the second column when
-    there is one. ``key`` names the board in the saved settings."""
+    """``sections`` in their default order. ``key`` names the board in the saved settings.
+    ``columns`` is how many there is room for, which follows the width alone."""
 
     columnsChanged = Signal(int)
 
-    def __init__(self, key: str, sections: list[Section], right: list[Section], parent=None):
+    def __init__(self, key: str, sections: list[Section], parent=None):
         super().__init__(parent)
         self.key = key
         self.columns = 0  # not laid out yet
-        self._default = ([s.key for s in sections], [s.key for s in right])
+        self._default = [s.key for s in sections]
         self._sections = {s.key: s for s in sections}
-        self.order, self.right = self._restored(load_layout(key))
+        self.order = self._restored(load_layout(key))
 
         self.stacks: list[SectionStack] = []
         self._scrolls: list[QScrollArea] = []
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.setChildrenCollapsible(False)
         for _ in range(2):
-            stack = SectionStack("Drag a section here by its title bar, or narrow the panel for one column.")
+            stack = SectionStack()
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)  # the sections have their own outline
@@ -85,6 +85,12 @@ class SectionBoard(QWidget):
         self._scroller.setInterval(SCROLL_TICK_MS)
         self._scroller.timeout.connect(self._scroll_at_edge)
 
+        self._flow_soon = QTimer(self)  # once for all that changes together
+        self._flow_soon.setSingleShot(True)
+        self._flow_soon.setInterval(0)
+        self._flow_soon.timeout.connect(self._arrange)
+        for stack in self.stacks:
+            stack.installEventFilter(self)
         for section in sections:
             section.installEventFilter(self)
             title = section.title
@@ -98,6 +104,7 @@ class SectionBoard(QWidget):
                 lambda pos, section=section: self.menu(section).exec(section.title.mapToGlobal(pos)))
         self.setMinimumWidth(self.column_width)
         self._set_columns(1)
+        self._arrange()
 
     # --- Columns -------------------------------------------------------------------------------
 
@@ -112,67 +119,75 @@ class SectionBoard(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._set_columns(2 if self.width() >= 2 * self.column_width + self._splitter.handleWidth() else 1)
+        self._flow_soon.start()  # not now: Qt may be going through the sections, to show them
 
     def _set_columns(self, columns: int) -> None:
         if columns != self.columns:
             self.columns = columns
-            self._arrange()
             self.columnsChanged.emit(columns)
 
     def _arrange(self) -> None:
-        two = self.columns == 2
-        for i, stack in enumerate(self.stacks):
-            stack.set_sections([self._sections[k] for k in self.order if (two and k in self.right) == bool(i)])
-        self._scrolls[1].setVisible(two)
+        """Flow the sections. Where each goes depends only on the order, the size of the board
+        and the sections' heights, never on where they are now, so this settles at once."""
+        at = self._break()
+        if [[s.key for s in stack.sections] for stack in self.stacks] != [self.order[:at], self.order[at:]]:
+            focused = QApplication.focusWidget()  # a section that changes column would lose it
+            for stack, keys in zip(self.stacks, (self.order[:at], self.order[at:])):
+                stack.set_sections([self._sections[k] for k in keys])
+            if focused is not None and self.isAncestorOf(focused) and not focused.hasFocus():
+                focused.setFocus()
+        self._scrolls[1].setVisible(at < len(self.order))
+
+    def _break(self) -> int:
+        """Where in the order the second column starts: the end of it when one column will do."""
+        shown = [k for k in self.order if not self._sections[k].isHidden()]
+        room = self.height() - 1  # the line along the top
+        if self.columns == 1 or len(shown) < 2 or sum(self._heights(shown, self.width())) <= room:
+            return len(self.order)
+        heights = self._heights(shown, (self.width() - self._splitter.handleWidth()) // 2)
+        parts = {i: (sum(heights[:i]), sum(heights[i:])) for i in range(1, len(shown))}
+        fitting = [i for i, part in parts.items() if max(part) <= room]
+        # As much as fits in the first; if one has to scroll anyway, as even as can be.
+        return self.order.index(shown[max(fitting) if fitting else min(parts, key=lambda i: max(parts[i]))])
+
+    def _heights(self, keys: list[str], width: int) -> list[int]:
+        return [s.heightForWidth(width) if s.hasHeightForWidth() else s.sizeHint().height()
+                for s in (self._sections[k] for k in keys)]
 
     def eventFilter(self, watched, event) -> bool:
-        # A section shown or hidden by its panel: a column may have become empty, or stopped being.
-        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
-            for stack in self.stacks:
-                stack.show_hint()
+        # A section was shown or hidden by its panel, or is taller or shorter than it was.
+        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent, QEvent.Type.LayoutRequest):
+            self._flow_soon.start()
         return super().eventFilter(watched, event)
 
     # --- The arrangement -----------------------------------------------------------------------
 
-    def _restored(self, saved: tuple[list[str], list[str]] | None) -> tuple[list[str], list[str]]:
-        """A saved arrangement made to fit the sections there are now: one that is gone is
-        dropped, and one that is new goes after the section it follows by default."""
-        default, right = self._default
+    def _restored(self, saved: list[str] | None) -> list[str]:
+        """A saved order made to fit the sections there are now: one that is gone is dropped,
+        and one that is new goes after the section it follows by default."""
         if saved is None:
-            return list(default), list(right)
-        order = [k for k in dict.fromkeys(saved[0]) if k in self._sections]
-        side = [k for k in order if k in saved[1]]
-        for i, k in enumerate(default):
+            return list(self._default)
+        order = [k for k in dict.fromkeys(saved) if k in self._sections]
+        for i, k in enumerate(self._default):
             if k not in order:
-                order.insert(order.index(default[i - 1]) + 1 if i else 0, k)
-                if k in right:
-                    side.append(k)
-        return order, side
+                order.insert(order.index(self._default[i - 1]) + 1 if i else 0, k)
+        return order
 
-    def move(self, section: Section, before: Section | None, column: int | None = None) -> None:
-        """Put ``section`` just above ``before``, or last (in its column, when there are two)
-        if None. ``column``, 0 or 1, moves it there; None leaves it on the side it is on."""
+    def move(self, section: Section, before: Section | None) -> None:
+        """Put ``section`` just above ``before``, or last if None."""
         if before is section:
             return
-        key = section.key
-        side = [k for k in self.right if k != key]
-        if column == 1 or (column is None and key in self.right):
-            side.append(key)
-        order = [k for k in self.order if k != key]
-        if before is not None:
-            order.insert(order.index(before.key), key)
-        else:
-            beside = [k for k in order if self.columns == 1 or (k in side) == (key in side)]
-            order.insert(order.index(beside[-1]) + 1 if beside else len(order), key)
-        if (order, set(side)) != (self.order, set(self.right)):
-            self.order, self.right = order, side
-            save_layout(self.key, (order, side))
+        order = [k for k in self.order if k != section.key]
+        order.insert(order.index(before.key) if before is not None else len(order), section.key)
+        if order != self.order:
+            self.order = order
+            save_layout(self.key, order)
             self._arrange()
 
     def reset(self) -> None:
-        """Back to the default arrangement. What is collapsed stays so."""
+        """Back to the default order. What is collapsed stays so."""
         save_layout(self.key, None)
-        self.order, self.right = self._restored(None)
+        self.order = self._restored(None)
         self._arrange()
 
     def set_all_collapsed(self, collapsed: bool) -> None:
@@ -183,8 +198,7 @@ class SectionBoard(QWidget):
 
     def menu(self, section: Section) -> QMenu:
         """What can be done from a title bar, for the keyboard and for whoever doesn't drag."""
-        column = next(i for i, stack in enumerate(self.stacks) if section in stack.sections)
-        shown = self.stacks[column].shown()
+        shown = [s for stack in self.stacks for s in stack.shown()]
         at = shown.index(section)
         menu = QMenu(self)
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -192,22 +206,19 @@ class SectionBoard(QWidget):
         up.setEnabled(at > 0)
         down = menu.addAction("Move down", lambda: self.move(section, shown[at + 2] if at + 2 < len(shown) else None))
         down.setEnabled(at + 1 < len(shown))
-        if self.columns == 2:
-            menu.addAction("Move to the left column" if column else "Move to the right column",
-                           lambda: self.move(section, None, 1 - column))
         menu.addSeparator()
         menu.addAction("Collapse all", lambda: self.set_all_collapsed(True))
         menu.addAction("Expand all", lambda: self.set_all_collapsed(False))
         menu.addSeparator()
         reset = menu.addAction("Reset section order", self.reset)
-        reset.setEnabled((self.order, set(self.right)) != (self._default[0], set(self._default[1])))
+        reset.setEnabled(self.order != self._default)
         return menu
 
     # --- Dragging ------------------------------------------------------------------------------
 
     def _target(self) -> tuple[int, Section | None]:
         """The column under the cursor, and the section there that a drop would go above."""
-        column = int(self.columns == 2 and self.mapFromGlobal(self._cursor).x() >= self._scrolls[1].x())
+        column = int(not self._scrolls[1].isHidden() and self.mapFromGlobal(self._cursor).x() >= self._scrolls[1].x())
         y = self.stacks[column].mapFromGlobal(self._cursor).y()
         return column, next((s for s in self.stacks[column].shown() if y < s.y() + s.height() / 2), None)
 
@@ -239,7 +250,9 @@ class SectionBoard(QWidget):
     def _drop(self, section: Section) -> None:
         column, before = self._target()
         self._end_drag()
-        self.move(section, before, column if self.columns == 2 else None)
+        if before is None and column == 0:  # below the first column: above what the second starts with
+            before = next(iter(self.stacks[1].shown()), None)
+        self.move(section, before)
 
     def _end_drag(self) -> None:
         self._scroller.stop()

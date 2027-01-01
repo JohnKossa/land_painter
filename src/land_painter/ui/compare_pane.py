@@ -505,8 +505,7 @@ class ComparePane(QWidget):
         self.summary_section = section("Summary", "compare.summary", self.summary, self.summary_note)
         self.matrix_section = section("How different?", "compare.difference", self.matrix, self.matrix_note)
         self.board = SectionBoard("compare", [self.hoods_section, self.chart_section, self.summary_section,
-                                              self.matrix_section],
-                                  right=[self.chart_section, self.matrix_section])
+                                              self.matrix_section])
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)

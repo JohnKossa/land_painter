@@ -51,9 +51,11 @@ def test_a_damaged_settings_file_means_nothing_collapsed(settings, text):
     assert sections.load_collapsed() == set()
 
 
-def make_board(keys="abcd", right="cd"):
+def make_board(keys="abcd", height=100):
     made = {k: make(f"Section {k}", k) for k in keys}
-    return SectionBoard("test", list(made.values()), [made[k] for k in right]), made
+    for section in made.values():
+        section.body.setMinimumHeight(height)
+    return SectionBoard("test", list(made.values())), made
 
 
 def columns(board):
@@ -63,68 +65,86 @@ def columns(board):
 def show(board, qapp, width, height=600):  # noqa: F811
     board.resize(width, height)
     board.show()
-    qapp.processEvents()
+    settle(qapp)
 
 
-def test_columns_follow_the_width_only(qapp):  # noqa: F811
-    board, made = make_board()
+def settle(qapp):  # noqa: F811
+    for _ in range(4):  # sizes are worked out, then the sections flow
+        qapp.processEvents()
+
+
+def test_a_second_column_only_when_one_is_too_short(qapp):  # noqa: F811
+    board, made = make_board()  # each a little over 100 tall
     seen = []
     board.columnsChanged.connect(seen.append)
     narrow, wide = board.column_width, 2 * board.column_width + 40
-    show(board, qapp, narrow)
-    assert columns(board) == ["abcd", ""]
+    show(board, qapp, narrow, 300)
+    assert columns(board) == ["abcd", ""]  # no room beside: it scrolls
     stack = board.stacks[0]
     for above, below in zip(stack.sections, stack.sections[1:]):
         assert below.y() == above.geometry().bottom() + 1  # no gaps
-    show(board, qapp, wide)
-    assert columns(board) == ["ab", "cd"] and all(s.isVisible() for s in made.values())
-    board.set_all_collapsed(True)
-    qapp.processEvents()
-    assert board.width() == wide and columns(board) == ["ab", "cd"]  # collapsing moves nothing across
-    assert made["b"].y() == made["a"].title.height() + 2 and made["b"].height() == made["b"].title.height() + 1
-    show(board, qapp, narrow)
+    show(board, qapp, wide, 800)
+    assert columns(board) == ["abcd", ""] and board._scrolls[1].isHidden()
+    assert made["a"].width() == wide and seen == [2]  # all of the width
+    show(board, qapp, wide, 400)
+    assert columns(board) == ["abc", "d"] and all(s.isVisible() for s in made.values())  # the first is filled
+    show(board, qapp, wide, 200)
+    assert columns(board) == ["ab", "cd"]  # neither fits: even
+    show(board, qapp, narrow, 300)
     assert columns(board) == ["abcd", ""] and seen == [2, 1]
     board.close()
 
 
-def test_moving_is_remembered_and_carries_between_widths(qapp):  # noqa: F811
+def test_sections_flow_as_their_heights_change(qapp):  # noqa: F811
+    from PySide6.QtWidgets import QLineEdit
+
     board, made = make_board()
-    show(board, qapp, 2 * board.column_width + 40)
-    board.move(made["d"], made["a"], 0)
+    entry = QLineEdit(made["d"].body)
+    wide = 2 * board.column_width + 40
+    show(board, qapp, wide, 450)
+    board.activateWindow()
+    entry.show()
+    entry.setFocus()
+    settle(qapp)
+    assert columns(board) == ["abc", "d"] and entry.hasFocus()
+    made["a"].title.click()
+    settle(qapp)
+    assert columns(board) == ["abcd", ""] and board.width() == wide
+    entry.setFocus()
+    made["b"].body.setMinimumHeight(250)  # its panel has more to say
+    settle(qapp)
+    assert columns(board) == ["abc", "d"] and entry.hasFocus()  # typing isn't cut short by a move
+    made["c"].hide()
+    settle(qapp)
+    assert columns(board) == ["abcd", ""]
+    made["c"].show()
+    settle(qapp)
+    assert columns(board) == ["abc", "d"] and made["c"].isVisible()
+    board.close()
+
+
+def test_moving_is_remembered(qapp):  # noqa: F811
+    board, made = make_board()
+    show(board, qapp, 2 * board.column_width + 40, 400)
+    board.move(made["d"], made["a"])
     assert columns(board) == ["dab", "c"]
-    board.move(made["a"], None, 1)
-    assert columns(board) == ["db", "ca"]
-    show(board, qapp, board.column_width)
-    assert columns(board) == ["dbca", ""]
-    board.move(made["b"], None)  # in one column: last, and it stays a left-hand section
+    board.move(made["a"], None)
+    assert columns(board) == ["dbc", "a"]
     board.close()
 
     again, _ = make_board()
     show(again, qapp, again.column_width)
-    assert columns(again) == ["dcab", ""]
-    show(again, qapp, 2 * again.column_width + 40)
-    assert columns(again) == ["db", "ca"]
+    assert columns(again) == ["dbca", ""]
     again.reset()
-    assert columns(again) == ["ab", "cd"] and sections.load_layout("test") is None
+    assert columns(again) == ["abcd", ""] and sections.load_layout("test") is None
     again.close()
 
 
-def test_an_emptied_column_can_be_dropped_on(qapp):  # noqa: F811
-    board, made = make_board("ab", "b")
-    show(board, qapp, 2 * board.column_width + 40)
-    board.move(made["b"], None, 0)
-    qapp.processEvents()
-    assert columns(board) == ["ab", ""] and board.stacks[1]._hint.isVisible()
-    drag(qapp, made["a"], board.stacks[1], 40)
-    assert columns(board) == ["b", "a"] and not board.stacks[1]._hint.isVisible()
-    board.close()
-
-
 def test_saved_layouts_survive_sections_coming_and_going(qapp):  # noqa: F811
-    sections.save_layout("test", (["d", "gone", "a", "c"], ["gone", "c", "d"]))
+    sections.save_layout("test", ["d", "gone", "a", "c"])
     sections.save_collapsed("a", True)  # keeps the layout
-    board, _ = make_board("abcde", "cde")
-    assert board.order == ["d", "e", "a", "b", "c"] and set(board.right) == {"c", "d", "e"}
+    board, _ = make_board("abcde")
+    assert board.order == ["d", "e", "a", "b", "c"]
 
 
 def drag(qapp, section, onto, y, cancel=False):  # noqa: F811
@@ -164,15 +184,21 @@ def test_dragging_a_title_bar(qapp):  # noqa: F811
     assert columns(board) == ["dbca", ""] and board._marker.isHidden() and not made["a"].collapsed
     made["a"].title.click()
     assert made["a"].collapsed
-    show(board, qapp, 2 * board.column_width + 40)
-    drag(qapp, made["b"], made["c"], 3)
-    assert columns(board) == ["da", "bc"] or columns(board) == ["a", "dbc"]
+    made["a"].title.click()
+    show(board, qapp, 2 * board.column_width + 40, 400)
+    assert columns(board) == ["dbc", "a"]
+    drag(qapp, made["a"], made["b"], 3)  # across
+    assert columns(board) == ["dab", "c"]
+    drag(qapp, made["d"], board.stacks[1], 390)
+    assert columns(board) == ["abc", "d"]
+    drag(qapp, made["a"], board.stacks[0], 395)  # below the first column: between the two
+    assert columns(board) == ["bca", "d"]
     board.close()
 
 
 def test_the_title_bar_menu(qapp):  # noqa: F811
     board, made = make_board()
-    show(board, qapp, 2 * board.column_width + 40)
+    show(board, qapp, 2 * board.column_width + 40, 400)
 
     def run(section, text):
         menu = board.menu(section)
@@ -183,13 +209,13 @@ def test_the_title_bar_menu(qapp):  # noqa: F811
     enabled = {a.text(): a.isEnabled() for a in board.menu(made["a"]).actions() if a.text()}
     assert not enabled["Move up"] and enabled["Move down"] and not enabled["Reset section order"]
     run(made["a"], "Move down")
-    assert columns(board) == ["ba", "cd"]
+    assert columns(board) == ["bac", "d"]
     run(made["a"], "Move up")
-    assert columns(board) == ["ab", "cd"]
-    run(made["a"], "Move to the right column")
-    assert columns(board) == ["b", "cda"]
+    assert columns(board) == ["abc", "d"]
+    run(made["c"], "Move down")  # past the end of the column
+    assert columns(board) == ["abd", "c"]
     run(made["a"], "Reset section order")
-    assert columns(board) == ["ab", "cd"]
+    assert columns(board) == ["abc", "d"]
     run(made["a"], "Collapse all")
     assert all(s.collapsed for s in made.values()) and sections.load_collapsed() == set("abcd")
     board.close()

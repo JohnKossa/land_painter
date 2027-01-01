@@ -41,10 +41,11 @@ def test_everything_fits_a_narrow_panel(qapp, pane):  # noqa: F811
     assert board.columns == 1 and pane.width() == board.column_width + 12
     for section in board._sections.values():
         assert section.minimumSizeHint().width() <= board.column_width - board._bar_width(), section.key
-    pane.resize(2 * pane.minimumWidth() + 40, 900)
+    pane.resize(2 * pane.minimumWidth() + 40, 500)
     settle(qapp)
     assert board.columns == 2
-    assert [s.key for s in board.stacks[1].sections] == ["compare.distribution", "compare.difference"]
+    order = [s.key for stack in board.stacks for s in stack.sections]
+    assert order == board.order and all(stack.shown() for stack in board.stacks)
 
 
 def test_the_attribute_stays_with_every_section_collapsed(qapp, pane):  # noqa: F811
