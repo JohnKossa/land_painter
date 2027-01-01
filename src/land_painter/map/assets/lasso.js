@@ -4,8 +4,11 @@
 // ``unproject`` turns a screen point [x, y] into [lng, lat] for the map as it is now;
 // ``onDrawn(lngLat, mode)`` gets the finished outline. Shift+drag creates a
 // sub-neighborhood ("create"); ctrl+shift+drag moves parcels ("reassign").
+// ``onEscape()`` is called for Escape when no drag is in progress (clearing the selection).
+// Keys reach this page only while the map has the keyboard focus, so Escape pressed in a
+// panel (a text box, a table, a dropdown list) never gets here.
 
-function setupLasso(container, unproject, onDrawn) {
+function setupLasso(container, unproject, onDrawn, onEscape) {
   const canvas = document.getElementById('lasso');
   const ctx = canvas.getContext('2d');
   let points = null;
@@ -81,8 +84,11 @@ function setupLasso(container, unproject, onDrawn) {
     e.stopPropagation();
     cancel();
   }, true);
-  // Escape anywhere cancels a drag in progress.
+  // Escape cancels a drag in progress, and otherwise clears the selection.
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && points) { e.stopPropagation(); cancel(); }
+    if (e.key !== 'Escape' || e.repeat) return;
+    e.stopPropagation();
+    if (points) cancel();
+    else if (onEscape) onEscape();
   });
 }

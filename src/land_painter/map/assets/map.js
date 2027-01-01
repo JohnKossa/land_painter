@@ -349,14 +349,15 @@ async function loadData() {
   container.addEventListener('webglcontextlost', () => LP.fail('the GPU stopped drawing (WebGL context lost)'), true);
   setupLasso(container,
     (point) => state.deck.getViewports()[0].unproject(point),
-    (lngLat, mode) => { startTimer('lasso'); state.bridge.lasso(JSON.stringify(lngLat), mode); });
+    (lngLat, mode) => { startTimer('lasso'); state.bridge.lasso(JSON.stringify(lngLat), mode); },
+    () => state.bridge.clearSelection());
 
   startTimer('first_render', t0);
   recolor();
   state.afterFirstRender = () => onSalesChanged(0);  // sale points once parcels are on screen
   setStatus(`${meta.n_parcels.toLocaleString()} parcels · click: open neighborhood · `
             + `shift+drag: new sub-neighborhood · ctrl+shift+drag: move parcels into the selected neighborhood · `
-            + `Esc / right-click: cancel drag`);
+            + `right-click: cancel drag · Esc: cancel drag, or clear selection`);
 }
 
 window.startMap = async function () {

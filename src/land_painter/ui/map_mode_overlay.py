@@ -45,7 +45,8 @@ class MapModeOverlay(QFrame):
     call :meth:`attach` so the overlay tracks the map's geometry.
     """
 
-    def __init__(self, neighborhood_action: QAction, parcel_action: QAction, parent: QWidget | None = None):
+    def __init__(self, neighborhood_action: QAction, parcel_action: QAction, clear_action: QAction | None = None,
+                 parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("mapModeOverlay")
         self.setStyleSheet(_STYLE)
@@ -56,12 +57,23 @@ class MapModeOverlay(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(3)
-        for action in (neighborhood_action, parcel_action):
+        for action in (neighborhood_action, parcel_action, clear_action):
+            if action is None:
+                continue
             button = QToolButton(self)
             button.setDefaultAction(action)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             layout.addWidget(button)
+        # Clearing the selection: shown only while there is one, which it also says.
+        self.clear_button = button if clear_action is not None else None
+        if self.clear_button is not None:
+            self.clear_button.setVisible(False)
+
+    def set_can_clear(self, can: bool) -> None:
+        if self.clear_button is not None and can != self.clear_button.isVisibleTo(self):
+            self.clear_button.setVisible(can)
+            self._reposition()
 
     def attach(self, view: QWidget) -> None:
         """Parent the overlay to ``view`` and keep it pinned to the top-left as it resizes."""

@@ -92,6 +92,7 @@ class MapBridge(QObject):
     partClicked = Signal(int)
     saleClicked = Signal(int)  # index into the currently shown sale points
     lassoDrawn = Signal(object, str)  # list of [lng, lat], mode ("create" or "reassign")
+    clearRequested = Signal()  # Escape on the map, with no drag in progress
     timingReported = Signal(str, float)
     started = Signal(str, str, str)  # renderer the page chose ("gpu" or "tiles"), why, what it found (JSON)
     failed = Signal(str)  # the page could not draw the map, and why
@@ -111,6 +112,10 @@ class MapBridge(QObject):
     @Slot(str, str)
     def lasso(self, coords_json: str, mode: str):
         self.lassoDrawn.emit(json.loads(coords_json), mode)
+
+    @Slot()
+    def clearSelection(self):
+        self.clearRequested.emit()
 
     @Slot(str, float)
     def reportTiming(self, name: str, ms: float):

@@ -185,6 +185,7 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         bridge.partClicked.connect(self._on_part_clicked)
         bridge.saleClicked.connect(self._on_sale_point_clicked)
         bridge.lassoDrawn.connect(self.lasso)
+        bridge.clearRequested.connect(self.clear_selection)
         bridge.timingReported.connect(self.timing)
         self.timing.connect(self._show_timing)
         self.map.rendererChanged.connect(self._map_renderer_changed)
@@ -378,6 +379,11 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         dock.setObjectName("neighborhood")
         dock.setWidget(self.popup)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+        # Floating, it opens beside the clicked parcel without taking the keyboard from the map,
+        # so that Escape then still clears the selection (and the panel with it); a click in it
+        # gives it the keyboard as usual. (Windows already shows a floating dock so; this says
+        # it is wanted, wherever that is not so.)
+        dock.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         dock.hide()
         self._popup_width = DockWidth(self, [dock], "neighborhood", default=self.popup.minimumWidth() + 16)
         # The panel's metrics (and the spatial permutation test) are only computed
@@ -406,8 +412,15 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         menu.addAction(self.act_open_neighborhood)
         menu.addAction(self.act_inspect_parcel)
 
-        self.map_mode_overlay = MapModeOverlay(self.act_open_neighborhood, self.act_inspect_parcel)
+        # No keyboard shortcut of its own: Escape clears only on the map (see lasso.js), not in a panel.
+        self.act_clear_selection = QAction("✕  Clear selection", self)
+        self.act_clear_selection.setToolTip("Select nothing, so every neighborhood shows in its own colors "
+                                            "(or press Esc on the map)")
+        self.act_clear_selection.triggered.connect(self.clear_selection)
+        self.map_mode_overlay = MapModeOverlay(self.act_open_neighborhood, self.act_inspect_parcel,
+                                               self.act_clear_selection)
         self.map_mode_overlay.attach(self.map)
+        self.map_mode_overlay.set_can_clear(self.selected != ROOT)
 
     def _build_map_renderer_menu(self) -> None:
         """View > Map Renderer: how the map is drawn. Automatic uses the GPU where the map page
@@ -991,11 +1004,21 @@ class MainWindow(SessionFilesMixin, QMainWindow):
             self.compare_pane.map_selection = neighborhood
         self.statusBar().showMessage(f"Selected {self.session.neighborhoods.neighborhoods[neighborhood].name}", 5000)
         self.map_controller.select(neighborhood)
+        if hasattr(self, "map_mode_overlay"):
+            self.map_mode_overlay.set_can_clear(neighborhood != ROOT)
         self._update_sales_neighborhood()
         if hasattr(self, "land_panel"):
             self.land_panel.show_neighborhood(neighborhood)
             self.popup.show_neighborhood(neighborhood)
         self._refresh_panel_metrics()  # selection doesn't change the county-wide banner
+
+    def clear_selection(self) -> None:
+        """Select nothing (the top of the tree, "Everything"), so that no neighborhood is faded, and
+        put the neighborhood panel away. Escape on the map, or its ✕ button."""
+        if self.selected != ROOT:
+            self._select(ROOT)
+        self.popup_dock.hide()
+        self.statusBar().showMessage("Nothing selected · click a parcel to select its neighborhood", 5000)
 
     def lasso(self, coords, mode: str = "create") -> int | None:
         """Shift+drag: create a child of the selected neighborhood from lassoed parcels.
@@ -1013,6 +1036,10 @@ class MainWindow(SessionFilesMixin, QMainWindow):
         return child
 
     def reassign(self, coords) -> int | None:
+        if self.selected == ROOT:  # would take the parcels out of their neighborhoods: rarely meant
+            self.statusBar().showMessage("Select a neighborhood first: ctrl+shift+drag moves parcels into the "
+                                         "selected neighborhood", 8000)
+            return None
         model = self.session.neighborhoods
         moving, emptied = self.session.plan_reassign(self.selected, self.layer.query_polygon(coords))
         target = model.neighborhoods[self.selected].name

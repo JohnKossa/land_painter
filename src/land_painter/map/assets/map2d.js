@@ -744,7 +744,8 @@ window.startMap = async function () {
   setupInput();
   setupLasso(container,
     ([sx, sy]) => { const [wx, wy] = unproject(sx, sy); return [lngOf(wx), latOf(wy)]; },
-    (lngLat, mode) => { startTimer('lasso'); bridge.lasso(JSON.stringify(lngLat), mode); });
+    (lngLat, mode) => { startTimer('lasso'); bridge.lasso(JSON.stringify(lngLat), mode); },
+    () => bridge.clearSelection());
 
   startTimer('first_render', t0);
   requestDraw();
@@ -752,6 +753,6 @@ window.startMap = async function () {
   if (meta.highlight && meta.highlight.length) onHighlightChanged();
   setStatus(`${meta.n_parcels.toLocaleString()} parcels · compatibility map (no GPU) · click: open neighborhood · `
             + `shift+drag: new sub-neighborhood · ctrl+shift+drag: move parcels into the selected neighborhood · `
-            + `Esc / right-click: cancel drag`);
+            + `right-click: cancel drag · Esc: cancel drag, or clear selection`);
 };
 })();
