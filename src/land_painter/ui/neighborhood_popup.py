@@ -79,12 +79,11 @@ class NeighborhoodPopup(QWidget):
             counts.addWidget(label)
         counts.addStretch()
 
-        # In the order for one column: the score, then what is tuned against it, then the rest.
+        # The score, then what is tuned against it, then the rest.
         land = [land_panel.rate_section, land_panel.adjustments_section, land_panel.values_section]
         rest = [metrics_panel.uniformity_section, metrics_panel.allocation_section, metrics_panel.roll_section,
                 metrics_panel.evidence_section]
-        self.board = SectionBoard("neighborhood", [metrics_panel.ratio_section, *land, *rest],
-                                  right=[metrics_panel.ratio_section, *rest])
+        self.board = SectionBoard("neighborhood", [metrics_panel.ratio_section, *land, *rest])
         self.board.columnsChanged.connect(self._columns_changed)
 
         layout = QVBoxLayout(self)

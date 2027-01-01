@@ -88,20 +88,20 @@ def save_expanded(key: str, expanded: bool) -> None:
     _save_key("expanded", key, expanded)
 
 
-def load_layout(board: str) -> tuple[list[str], list[str]] | None:
-    """A board's saved arrangement: the section keys in order, and those in the right column."""
+def load_layout(board: str) -> list[str] | None:
+    """A board's saved arrangement: the section keys in order."""
     layouts = _read().get("layouts")
     layout = layouts.get(board) if isinstance(layouts, dict) else None
-    return (_strings(layout.get("order")), _strings(layout.get("right"))) if isinstance(layout, dict) else None
+    return _strings(layout.get("order")) if isinstance(layout, dict) else None
 
 
-def save_layout(board: str, layout: tuple[list[str], list[str]] | None) -> None:
-    """Remember a board's arrangement; None forgets it, for the default one."""
+def save_layout(board: str, order: list[str] | None) -> None:
+    """Remember the order of a board's sections; None forgets it, for the default one."""
     data = _read()
     layouts = data.get("layouts")
     layouts = {k: v for k, v in layouts.items() if k != board} if isinstance(layouts, dict) else {}
-    if layout is not None:
-        layouts[board] = {"order": layout[0], "right": layout[1]}
+    if order is not None:
+        layouts[board] = {"order": order}
     _write({**data, "layouts": layouts})
 
 
