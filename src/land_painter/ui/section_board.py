@@ -5,6 +5,9 @@ moving a section never changes the panel's size or the number of columns; the us
 narrows the panel for that. Sections are dragged by their title bars, or moved from the title
 bar's context menu. The arrangement is one order plus which sections go in the right column
 when there are two, so it carries over between a narrow panel and a wide one.
+
+There is never an empty column. When the arrangement would leave one, the sections flow from
+the left column into the right one in their order, divided where the two come out most even.
 """
 
 from __future__ import annotations
@@ -61,7 +64,7 @@ class SectionBoard(QWidget):
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
         self._splitter.setChildrenCollapsible(False)
         for _ in range(2):
-            stack = SectionStack("Drag a section here by its title bar, or narrow the panel for one column.")
+            stack = SectionStack()
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.Shape.NoFrame)  # the sections have their own outline
@@ -120,17 +123,42 @@ class SectionBoard(QWidget):
             self.columnsChanged.emit(columns)
 
     def _arrange(self) -> None:
-        two = self.columns == 2
+        side = [] if self.columns == 1 else self.right if self._fills_both(self.right) else self._flowed()
         for i, stack in enumerate(self.stacks):
-            stack.set_sections([self._sections[k] for k in self.order if (two and k in self.right) == bool(i)])
-        self._scrolls[1].setVisible(two)
+            stack.set_sections([self._sections[k] for k in self.order if (k in side) == bool(i)])
+        self._scrolls[1].setVisible(bool(self.stacks[1].shown()))
+
+    def _shown(self) -> list[str]:
+        return [k for k in self.order if not self._sections[k].isHidden()]
+
+    def _fills_both(self, side: list[str]) -> bool:
+        """Whether both columns have something to see with ``side`` in the right one."""
+        return len({k in side for k in self._shown()}) == 2
+
+    def _flowed(self) -> list[str]:
+        """The sections for the right column when they flow: the last ones in the order, from
+        where the taller column is the shortest. None if there is only one to see."""
+        shown = self._shown()
+        if len(shown) < 2:
+            return []
+        width = (self.width() - self._splitter.handleWidth()) // 2 - self._bar_width()
+        heights = [s.heightForWidth(width) if s.hasHeightForWidth() else s.sizeHint().height()
+                   for s in (self._sections[k] for k in shown)]
+        cut = min(range(1, len(shown)), key=lambda i: max(sum(heights[:i]), sum(heights[i:])))
+        return self.order[self.order.index(shown[cut]):]
 
     def eventFilter(self, watched, event) -> bool:
-        # A section shown or hidden by its panel: a column may have become empty, or stopped being.
-        if event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
-            for stack in self.stacks:
-                stack.show_hint()
+        # A section shown or hidden by its panel: a column may have become empty, or the user's
+        # own arrangement may fill both again. Otherwise what has flowed stays where it is.
+        if self.columns == 2 and event.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
+            placed = self._placed()
+            if not self._fills_both(placed) or (self._fills_both(self.right) and set(placed) != set(self.right)):
+                self._arrange()
         return super().eventFilter(watched, event)
+
+    def _placed(self) -> list[str]:
+        """The sections in the right column: as they are on screen, or in one column would be."""
+        return [s.key for s in self.stacks[1].sections] if self.columns == 2 else self.right
 
     # --- The arrangement -----------------------------------------------------------------------
 
@@ -155,8 +183,9 @@ class SectionBoard(QWidget):
         if before is section:
             return
         key = section.key
-        side = [k for k in self.right if k != key]
-        if column == 1 or (column is None and key in self.right):
+        placed = self._placed()  # moved from where the user sees them, flowed or not
+        side = [k for k in placed if k != key]
+        if column == 1 or (column is None and key in placed):
             side.append(key)
         order = [k for k in self.order if k != key]
         if before is not None:
@@ -207,7 +236,7 @@ class SectionBoard(QWidget):
 
     def _target(self) -> tuple[int, Section | None]:
         """The column under the cursor, and the section there that a drop would go above."""
-        column = int(self.columns == 2 and self.mapFromGlobal(self._cursor).x() >= self._scrolls[1].x())
+        column = int(not self._scrolls[1].isHidden() and self.mapFromGlobal(self._cursor).x() >= self._scrolls[1].x())
         y = self.stacks[column].mapFromGlobal(self._cursor).y()
         return column, next((s for s in self.stacks[column].shown() if y < s.y() + s.height() / 2), None)
 

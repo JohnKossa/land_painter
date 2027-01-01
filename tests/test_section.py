@@ -109,14 +109,40 @@ def test_moving_is_remembered_and_carries_between_widths(qapp):  # noqa: F811
     again.close()
 
 
-def test_an_emptied_column_can_be_dropped_on(qapp):  # noqa: F811
-    board, made = make_board("ab", "b")
+def test_sections_flow_into_a_column_that_would_be_empty(qapp):  # noqa: F811
+    board, made = make_board("abcde", "e")
+    made["a"].body.setMinimumHeight(300)
     show(board, qapp, 2 * board.column_width + 40)
-    board.move(made["b"], None, 0)
+    assert columns(board) == ["abcd", "e"]  # uneven, but the user's own
+    board.move(made["e"], None, 0)
     qapp.processEvents()
-    assert columns(board) == ["ab", ""] and board.stacks[1]._hint.isVisible()
-    drag(qapp, made["a"], board.stacks[1], 40)
-    assert columns(board) == ["b", "a"] and not board.stacks[1]._hint.isVisible()
+    assert columns(board) == ["a", "bcde"]  # a is as tall as the rest together
+    made["a"].set_collapsed(True)
+    qapp.processEvents()
+    assert columns(board) == ["a", "bcde"]  # collapsing moves nothing across
+    made["a"].set_collapsed(False)
+
+    # Moving one starts from what is on screen, and the rest stay put.
+    drag(qapp, made["e"], board.stacks[0], 2)
+    assert columns(board) == ["ea", "bcd"] and set(board.right) == set("bcd")
+    show(board, qapp, board.column_width)
+    assert columns(board) == ["eabcd", ""]
+    board.close()
+
+
+def test_sections_flow_when_their_panel_hides_a_whole_column(qapp):  # noqa: F811
+    board, made = make_board("abc", "c")
+    show(board, qapp, 2 * board.column_width + 40)
+    made["c"].hide()
+    qapp.processEvents()
+    assert columns(board) == ["a", "bc"]
+    made["b"].hide()
+    qapp.processEvents()
+    assert board._scrolls[1].isHidden() and made["a"].width() > board.column_width * 1.5  # one takes it all
+    made["b"].show()
+    made["c"].show()
+    qapp.processEvents()
+    assert columns(board) == ["ab", "c"] and made["c"].isVisible()  # back to the user's own
     board.close()
 
 
